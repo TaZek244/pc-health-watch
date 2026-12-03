@@ -182,7 +182,7 @@ class SimulationTest(unittest.TestCase):
     def test_gui_signal_from_heartbeat(self):
         keys = []
         w = wd.Watchdog(
-            cfg(mode="act"),
+            cfg(mode="act", gui_trigger_requires_corroboration=False),
             root=self.root,
             sysrq_fn=lambda k: keys.append(k),
             kmsg=FakeKmsg(),
@@ -195,6 +195,109 @@ class SimulationTest(unittest.TestCase):
         for t in range(400):
             w.tick(float(t))
         self.assertEqual(keys, ["s", "u", "o"])  # không OOM-kill khi chỉ giao diện treo
+
+
+class GpuHangTest(unittest.TestCase):
+    """Tái hiện sự cố thật: i915 GPU HANG, daemon người dùng ngừng nhịp tim, PSI io chỉ ~30% (< 80%)."""
+
+    GPU_EVENT = {"category": "gpu", "severity": "critical", "summary": "GPU Intel bị treo (GPU HANG)"}  # noqa: RUF012
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        write(self.root, "proc/meminfo", "MemTotal: 16000000 kB\nMemAvailable: 10000000 kB\n")
+        self.reports = os.path.join(self.root, "reports")
+        os.makedirs(self.reports)
+        patcher = mock.patch.object(wd, "REPORT_DIR", self.reports)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def simulate(self, mode="act", hang_at=100, beats_stop_at=103, beats_resume_at=None, until=500, **kw):
+        from healthwatch import heartbeat as hb
+
+        keys, kmsg, state = [], FakeKmsg(), {"mono": 0.0}
+
+        def heartbeats():
+            return [{"status": "running", "gui": None, "mono": state["mono"]}]
+
+        w = wd.Watchdog(
+            cfg(mode=mode, action="reboot", **kw),
+            root=self.root,
+            sysrq_fn=lambda k: keys.append(k) or True,
+            kmsg=kmsg,
+            heartbeats=heartbeats,
+            sleep=lambda s: None,
+        )
+        w.gui_hung, w.heartbeat_stuck, w.gui_failing = hb.gui_hung, hb.heartbeat_stuck, hb.gui_failing
+        io_total = 0
+        timeline = {}
+        for t in range(until):
+            if hang_at is not None and t in (hang_at, hang_at + 21):
+                kmsg.events.append(dict(self.GPU_EVENT, mono=float(t)))
+            stopped = beats_stop_at is not None and t >= beats_stop_at
+            if beats_resume_at is not None and t >= beats_resume_at:
+                stopped = False
+            if not stopped and t % 5 == 0:
+                state["mono"] = float(t)
+            if hang_at is not None and t >= hang_at:
+                io_total += 300000  # 30% io full — dưới ngưỡng 80% như trong log thật
+            write(self.root, "proc/pressure/memory", "some total=0\nfull total=0\n")
+            write(self.root, "proc/pressure/io", f"some total={io_total}\nfull total={io_total}\n")
+            w.tick(float(t))
+            if keys and "first_key" not in timeline:
+                timeline["first_key"] = t
+        return keys, kmsg, w, timeline
+
+    def test_gpu_hang_with_stuck_session_reboots(self):
+        keys, kmsg, _, timeline = self.simulate()
+        self.assertEqual(keys, ["s", "u", "b"])
+        # nhịp tim cuối t=100 → cũ quá 30 s từ t=131 → hành động 120 s sau đó, không phải 300 s
+        self.assertLessEqual(timeline["first_key"], 131 + 120 + 1)
+        with open(os.path.join(self.reports, os.listdir(self.reports)[0]), encoding="utf-8") as f:
+            report = json.load(f)
+        self.assertEqual(report["reasons"], ["gpu"])
+        self.assertEqual(report["outcome"], "action_reboot")
+        self.assertEqual(report["gpu_event"]["summary"], "GPU Intel bị treo (GPU HANG)")
+        self.assertTrue(any("GPU treo" in line for line in kmsg.lines))
+
+    def test_log_mode_only_logs(self):
+        keys, kmsg, _, _ = self.simulate(mode="log")
+        self.assertEqual(keys, [])
+        self.assertTrue(any("lẽ ra đã reboot" in line for line in kmsg.lines))
+
+    def test_gpu_hang_but_driver_recovers_does_nothing(self):
+        keys, _, w, _ = self.simulate(beats_stop_at=None)
+        self.assertEqual(keys, [])
+        self.assertFalse(w.detector.frozen)
+
+    def test_stale_heartbeat_without_gpu_event_does_nothing(self):
+        keys, _, _, _ = self.simulate(hang_at=None)
+        self.assertEqual(keys, [])
+
+    def test_session_unsticks_recovers(self):
+        keys, kmsg, _, _ = self.simulate(beats_resume_at=180)
+        self.assertEqual(keys, [])
+        self.assertTrue(any("hồi phục" in line for line in kmsg.lines))
+
+    def test_gpu_event_outside_window_ignored(self):
+        # daemon kẹt 400 s sau GPU HANG: quá cửa sổ 180 s → không liên quan
+        keys, _, _, _ = self.simulate(hang_at=10, beats_stop_at=250, until=600)
+        self.assertEqual(keys, [])
+
+    def test_gpu_action_floor(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump({"gpu_action_after_seconds": 5, "gpu_hang_window_seconds": 1}, f)
+        self.addCleanup(os.unlink, f.name)
+        config = wd.load_config(f.name)
+        self.assertEqual(config["gpu_action_after_seconds"], 60)
+        self.assertEqual(config["gpu_hang_window_seconds"], 30)
+
+    def test_deadline_uses_gpu_timeout(self):
+        det = wd.FreezeDetector(cfg())
+        self.assertEqual(det.deadline({"gpu"}), 120)
+        self.assertEqual(det.deadline({"io", "gpu"}), 120)
+        self.assertEqual(det.deadline({"io"}), 300)
 
 
 if __name__ == "__main__":

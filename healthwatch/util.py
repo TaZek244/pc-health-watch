@@ -45,3 +45,22 @@ def state_dir():
 def config_dir():
     base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
     return os.path.join(base, "pc-health-watch")
+
+
+def runtime_dir(uid=None):
+    """Thư mục runtime riêng của người dùng, không dùng chung khóa trong /tmp."""
+    if uid is None:
+        uid = os.getuid()
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    if base:
+        return base
+    system_dir = os.path.join("/run/user", str(uid))
+    if os.path.isdir(system_dir):
+        return system_dir
+    fallback = os.path.join("/tmp", "pc-health-watch-{}".format(uid))
+    try:
+        os.makedirs(fallback, mode=0o700, exist_ok=True)
+        os.chmod(fallback, 0o700)
+    except OSError:
+        pass
+    return fallback

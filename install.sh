@@ -14,6 +14,16 @@ UNIT_DIR="$HOME/.config/systemd/user"
 UNIT=pc-health-watch.service
 
 say() { printf '\033[1;35m==>\033[0m %s\n' "$*"; }
+pkg_install() {
+    if command -v pacman >/dev/null 2>&1; then
+        sudo pacman -S --needed --noconfirm "$@"
+    elif command -v apt-get >/dev/null 2>&1; then
+        sudo apt-get install -y "$@"
+    else
+        echo "Không tìm thấy pacman hoặc apt-get" >&2
+        return 1
+    fi
+}
 ask() {
     local reply
     read -r -p "$1 [y/N] " reply
@@ -30,12 +40,17 @@ install_user() {
         exit 1
     }
     say "Chép mã vào $DEST"
-    mkdir -p "$DEST" "$BIN" "$UNIT_DIR"
-    rm -rf "$DEST/healthwatch"
-    cp -r "$SRC/healthwatch" "$DEST/"
-    cp "$SRC/README.md" "$DEST/" 2>/dev/null || true
-    [[ -d $SRC/docs ]] && cp -r "$SRC/docs" "$DEST/"
-    find "$DEST" -name __pycache__ -prune -exec rm -rf {} +
+    mkdir -p "$BIN" "$UNIT_DIR" "$(dirname "$DEST")"
+    local staging old_dest
+    staging="$(mktemp -d "${DEST}.tmp.XXXXXX")"
+    cp -r "$SRC/healthwatch" "$staging/"
+    cp "$SRC/README.md" "$staging/" 2>/dev/null || true
+    [[ -d $SRC/docs ]] && cp -r "$SRC/docs" "$staging/"
+    find "$staging" -name __pycache__ -prune -exec rm -rf {} +
+    old_dest="${DEST}.old.$$"
+    if [[ -e $DEST ]]; then mv "$DEST" "$old_dest"; fi
+    mv "$staging" "$DEST"
+    [[ -e $old_dest ]] && rm -rf "$old_dest"
 
     say "Tạo lệnh $BIN/healthwatch"
     cat >"$BIN/healthwatch" <<EOF
@@ -61,13 +76,17 @@ EOF
 
 smart_sudoers() {
     local smartctl
-    smartctl="$(command -v smartctl || true)"
+    smartctl="$(PATH="$PATH:/usr/sbin:/sbin" command -v smartctl || true)"
     if [[ -z $smartctl ]]; then
         say "Cài smartmontools"
-        sudo apt-get install -y smartmontools
-        smartctl="$(command -v smartctl)"
+        pkg_install smartmontools
+        smartctl="$(PATH="$PATH:/usr/sbin:/sbin" command -v smartctl)"
     fi
-    local rule="$USER ALL=(root) NOPASSWD: $smartctl -j -a /dev/sd[a-z], $smartctl -j -a /dev/nvme[0-9]n[0-9], $smartctl --version"
+    local rule="$USER ALL=(root) NOPASSWD: $smartctl -j -a /dev/sd[a-z],"
+    rule+=" $smartctl -j -a /dev/sd[a-z][a-z],"
+    rule+=" $smartctl -j -a /dev/nvme[0-9]n[0-9],"
+    rule+=" $smartctl -j -a /dev/nvme[0-9][0-9]n[0-9],"
+    rule+=" $smartctl -j -a /dev/nvme[0-9]n[0-9][0-9], $smartctl --version"
     local tmp
     tmp="$(mktemp)"
     echo "$rule" >"$tmp"
@@ -91,15 +110,21 @@ setup_system() {
         echo 'kernel.sysrq=1' | sudo tee /etc/sysctl.d/99-sysrq.conf >/dev/null
         sudo sysctl -q --system
     fi
-    if ! systemctl is-active --quiet earlyoom && ask "Cài earlyoom (tự đóng app ngốn RAM trước khi máy đơ)?"; then
-        sudo apt-get install -y earlyoom
+    if ! systemctl is-active --quiet earlyoom && ! systemctl is-active --quiet systemd-oomd \
+        && ask "Cài earlyoom (tự đóng app ngốn RAM trước khi máy đơ)?"; then
+        pkg_install earlyoom
         sudo systemctl enable --now earlyoom
     fi
-    if ! id -nG | grep -qwE 'adm|systemd-journal' && ask "Thêm $USER vào nhóm adm để đọc kernel log?"; then
-        sudo usermod -aG adm "$USER"
+    if ! id -nG | grep -qwE 'adm|systemd-journal' && ask "Thêm $USER vào nhóm đọc kernel log?"; then
+        if getent group adm >/dev/null 2>&1; then
+            sudo usermod -aG adm "$USER"
+        else
+            sudo usermod -aG systemd-journal "$USER"
+        fi
         say "Cần đăng xuất/đăng nhập lại để có hiệu lực"
     fi
-    if ! command -v smartctl >/dev/null && ask "Cài smartmontools và cho phép đọc SMART?"; then
+    if ! PATH="$PATH:/usr/sbin:/sbin" command -v smartctl >/dev/null \
+        && ask "Cài smartmontools và cho phép đọc SMART?"; then
         smart_sudoers
     fi
 }
@@ -110,23 +135,22 @@ WD_CONF=/etc/pc-health-watch/watchdog.json
 
 install_watchdog() {
     say "Cài freeze watchdog vào $WD_DEST (root-owned) — xem docs/FREEZE-WATCHDOG.md"
-    # mã sẽ chạy bằng root: từ chối symlink (có thể trỏ ra file người dùng sửa được)
-    if [[ -n "$(find "$SRC/healthwatch" "$SRC/docs" -type l 2>/dev/null)" ]]; then
-        echo "Mã nguồn chứa symlink — từ chối cài vào root:" >&2
-        find "$SRC/healthwatch" "$SRC/docs" -type l >&2
-        exit 1
-    fi
-    sudo rm -rf "$WD_DEST/healthwatch"
+    # Sao chép vào staging root-owned trước khi kiểm tra, tránh TOCTOU từ cây nguồn người dùng.
+    local staging
+    staging="$(sudo mktemp -d /opt/pc-health-watch-staging.XXXXXX)"
+    sudo chmod 700 "$staging"
     sudo install -d -m 0755 -o root -g root "$WD_DEST" /etc/pc-health-watch
-    sudo cp -r "$SRC/healthwatch" "$WD_DEST/"
-    [[ -d $SRC/docs ]] && sudo cp -r "$SRC/docs" "$WD_DEST/"
-    sudo find "$WD_DEST" -name __pycache__ -prune -exec rm -rf {} +
-    sudo chown -R root:root "$WD_DEST"
-    sudo chmod -R go-w "$WD_DEST"
-    if [[ -n "$(sudo find "$WD_DEST" -type l -o ! -user root -o -perm /022)" ]]; then
-        echo "Kiểm tra $WD_DEST thất bại (symlink / không phải root / ghi được bởi người khác)" >&2
+    sudo cp -r "$SRC/healthwatch" "$staging/"
+    [[ -d $SRC/docs ]] && sudo cp -r "$SRC/docs" "$staging/"
+    sudo chown -R root:root "$staging"
+    sudo chmod -R go-w "$staging"
+    if [[ -n "$(sudo find "$staging" \( -type l -o ! -type f -a ! -type d -o ! -user root -o -perm /022 \) -print)" ]]; then
+        echo "Kiểm tra bản sao staging thất bại (symlink / loại file lạ / không phải root / ghi được bởi người khác)" >&2
+        sudo rm -rf "$staging"
         exit 1
     fi
+    sudo rm -rf "$WD_DEST"
+    sudo mv "$staging" "$WD_DEST"
     sudo python3 -m compileall -q "$WD_DEST/healthwatch" >/dev/null || true
 
     if sudo test -f "$WD_CONF"; then
@@ -137,8 +161,16 @@ install_watchdog() {
         echo "        'act' = tự tắt máy thật khi đơ quá 5 phút."
         if ask "Bật chế độ act (tự tắt máy thật) ngay bây giờ?"; then mode=act; fi
         if ask "Khởi động lại thay vì tắt hẳn (reboot thay cho poweroff)?"; then action=reboot; fi
-        printf '{\n  "mode": "%s",\n  "action": "%s",\n  "action_after_seconds": 300,\n  "detect_seconds": 30,\n  "oom_kill_after_seconds": 60\n}\n' \
-            "$mode" "$action" | sudo tee "$WD_CONF" >/dev/null
+        printf '%s\n' \
+            '{' \
+            "  \"mode\": \"$mode\"," \
+            "  \"action\": \"$action\"," \
+            '  "action_after_seconds": 300,' \
+            '  "detect_seconds": 30,' \
+            '  "oom_kill_after_seconds": 60,' \
+            '  "gpu_hang_window_seconds": 180,' \
+            '  "gpu_action_after_seconds": 120' \
+            '}' | sudo tee "$WD_CONF" >/dev/null
         sudo chmod 0644 "$WD_CONF"
     fi
     sudo cp "$SRC/systemd/$WD_UNIT" "/etc/systemd/system/$WD_UNIT"
@@ -156,7 +188,37 @@ uninstall() {
     rm -f "$UNIT_DIR/$UNIT" "$BIN/healthwatch"
     rm -rf "$DEST"
     systemctl --user daemon-reload
-    [[ -f /etc/sudoers.d/pc-health-watch ]] && sudo rm -f /etc/sudoers.d/pc-health-watch
+    local config_path="$HOME/.config/pc-health-watch/config.json"
+    if [[ -f $config_path ]] && python3 - "$config_path" <<'PY'
+import json
+import os
+import shutil
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as stream:
+        command = (json.load(stream).get("notify") or {}).get("command")
+    if not command:
+        raise SystemExit(1)
+    if command:
+        executable = os.path.expandvars(os.path.expanduser(command[0]))
+        if not os.path.dirname(executable):
+            executable = shutil.which(executable) or ""
+        if not executable or not os.access(executable, os.X_OK):
+            raise SystemExit(0)
+except (OSError, ValueError, TypeError, IndexError, KeyError):
+    pass
+else:
+    raise SystemExit(1)
+PY
+    then
+        say "Lưu ý: notify.command trong $config_path không còn trỏ tới file thực thi; cảnh báo sẽ dùng notify-send dự phòng."
+    fi
+    if sudo -n test -f /etc/sudoers.d/pc-health-watch 2>/dev/null; then
+        sudo rm -f /etc/sudoers.d/pc-health-watch
+    else
+        say "Không thể kiểm tra sudoers không cần mật khẩu; nếu còn, hãy tự xóa /etc/sudoers.d/pc-health-watch"
+    fi
     if [[ -f /etc/systemd/system/$WD_UNIT ]]; then
         sudo systemctl disable --now "$WD_UNIT" || true
         sudo rm -f "/etc/systemd/system/$WD_UNIT"

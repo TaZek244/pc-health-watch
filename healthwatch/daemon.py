@@ -26,7 +26,7 @@ def log(message):
 
 
 def status_path():
-    return os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "pc-health-watch-status.json")
+    return os.path.join(util.runtime_dir(), "pc-health-watch-status.json")
 
 
 def write_status(snapshot, active):
@@ -35,7 +35,19 @@ def write_status(snapshot, active):
     tmp = path + ".tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as stream:
-            json.dump({"pid": os.getpid(), "snapshot": snapshot, "active": active}, stream, ensure_ascii=False)
+            json.dump(
+                {
+                    "pid": os.getpid(),
+                    "uid": os.getuid(),
+                    "boot_id": util.boot_id(),
+                    "ts": time.time(),
+                    "version": _version(),
+                    "snapshot": snapshot,
+                    "active": active,
+                },
+                stream,
+                ensure_ascii=False,
+            )
         os.replace(tmp, path)
     except (OSError, TypeError, ValueError):
         pass
@@ -56,7 +68,8 @@ def pick_victim(snapshot, protect, uid=None, root="/"):
     uid = os.getuid() if uid is None else uid
     for proc in (snapshot.get("top") or {}).get("memory") or []:
         pid, name = proc.get("pid"), proc.get("name") or ""
-        if not pid or name in protect or pid == os.getpid():
+        protected = {str(item).casefold() for item in protect}
+        if not pid or str(name).casefold() in protected or pid == os.getpid():
             continue
         if _uid_of(pid, root) == uid:
             return proc
@@ -77,22 +90,29 @@ class Daemon:
             max_total_mb=storage.get("max_total_mb", 200),
             compress_after_days=storage.get("compress_after_days", 1),
         )
+        self.recorder.maintenance_in_write = False
         self.notifier = notifier or Notifier(cfg, log)
         self.engine = RuleEngine(cfg)
         self.events = queue.Queue()
         self.stop_event = threading.Event()
+        self.reload_event = threading.Event()
         self.follower_factory = follower_factory
         self.follower = None
         self.active = {}  # (rule,key) -> alert dict đang hiệu lực
         self.smart_problems = {}
+        self.smart_disabled = False
+        self.smart_disabled_at = None
         self.dedupe = {}
         self.pressure_since = None
         self.last_relief = float("-inf")
         self.schedule = AdaptiveSchedule(cfg)
         self.gui = None  # GuiMonitor
         self.gui_command = None
+        self.gui_env_values = None
         self.last_probe_detect = float("-inf")
         self.heartbeat = None
+        self.heartbeat_thread = None
+        self.maintenance_thread = None
         self.next_wait = cfg["interval_seconds"]
         self.config_mtime = self._config_mtime()
 
@@ -117,6 +137,12 @@ class Daemon:
         self.recorder.max_total_mb = storage.get("max_total_mb", 200)
         self.recorder.compress_after_days = storage.get("compress_after_days", 1)
         self.schedule = AdaptiveSchedule(cfg)
+        self.smart_disabled = False
+        self.smart_disabled_at = None
+        for ident in list(self.active):
+            rule_name = ident.split(":", 1)[0]
+            if not cfg["rules"].get(rule_name, {}).get("enabled", True):
+                self.active.pop(ident, None)
         log("đã nạp lại cấu hình")
 
     def emit(self, severity, title, body, rule, key="", tag=None, value=None):
@@ -160,18 +186,33 @@ class Daemon:
             from .collectors import smart
         except ImportError:
             return
-        if getattr(self, "smart_disabled", False) or not smart.available():
+        if getattr(self, "smart_disabled", False) and time.time() - (self.smart_disabled_at or 0) < 6 * 3600:
             return
+        if not smart.available():
+            return
+        if getattr(self, "smart_disabled", False):
+            log("thử lại SMART sau thời gian chờ 6 giờ")
+            self.smart_disabled = False
         try:
             results = smart.read_all()
+        except smart.SmartPermissionError as error:
+            self.smart_disabled = True
+            self.smart_disabled_at = time.time()
+            log("SMART bị tắt: {} — chạy ./install.sh --smart-sudoers".format(error))
+            return
+        except smart.SmartTransientError as error:
+            log("SMART lỗi tạm thời, sẽ thử lại: {}".format(error))
+            return
         except Exception as error:
             log(f"lỗi đọc SMART: {error}")
             return
         if not results and os.geteuid() != 0:
             # sudo -n bị từ chối: ngừng thử trong phiên này để không spam log xác thực mỗi giờ
             self.smart_disabled = True
+            self.smart_disabled_at = time.time()
             log(
-                "không đọc được SMART (cần sudo không mật khẩu) — chạy ./install.sh --smart-sudoers; tạm tắt kiểm tra SMART"
+                "không đọc được SMART (cần sudo không mật khẩu) — chạy ./install.sh --smart-sudoers;"
+                " tạm tắt kiểm tra SMART"
             )
             return
         for disk in results:
@@ -199,7 +240,7 @@ class Daemon:
                 event = self.events.get_nowait()
             except queue.Empty:
                 return
-            self.recorder.write("event", dict(event, ts=round(now, 3)))
+            self.recorder.write("event", event)
             severity = event.get("severity", "warning")
             if SEVERITY_RANK.get(severity, 1) < min_rank:
                 continue
@@ -270,9 +311,32 @@ class Daemon:
         )
         self.drain_events(now)
         self.maybe_relieve_memory(snapshot, now)
-        self.beat(now)
         write_status(snapshot, list(self.active.values()))
         return snapshot
+
+    def start_background_threads(self):
+        def heartbeat_loop():
+            while not self.stop_event.is_set():
+                try:
+                    self.beat(time.monotonic())
+                except Exception as error:
+                    log(f"lỗi nhịp tim: {error!r}")
+                self.stop_event.wait(max(1, self.config.get("gui_probe", {}).get("interval_seconds", 10)))
+
+        def maintenance_loop():
+            while not self.stop_event.is_set():
+                try:
+                    now = time.time()
+                    self.recorder.compress_old(now)
+                    self.recorder.enforce_limits(now)
+                except Exception as error:
+                    log(f"lỗi maintenance hộp đen: {error!r}")
+                self.stop_event.wait(3600)
+
+        self.heartbeat_thread = threading.Thread(target=heartbeat_loop, name="heartbeat", daemon=True)
+        self.maintenance_thread = threading.Thread(target=maintenance_loop, name="recorder-maintenance", daemon=True)
+        self.heartbeat_thread.start()
+        self.maintenance_thread.start()
 
     # ---------------------------------------------------------------- nhịp tim giao diện (cho watchdog root)
 
@@ -292,15 +356,18 @@ class Daemon:
             return
         if self.heartbeat is None:
             self.heartbeat = HeartbeatWriter()
-        # môi trường đồ họa có thể chưa sẵn lúc daemon khởi động hoặc đổi khi đăng nhập lại: dò lại mỗi 5 phút
-        if now - self.last_probe_detect >= 300:
+        # Môi trường đồ họa có thể chưa sẵn lúc daemon khởi động hoặc đổi khi đăng nhập lại.
+        env = gui_env()
+        relevant_env = tuple(env.get(key, "") for key in ("WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "DISPLAY"))
+        interval = 30 if self.gui is None else 300
+        if now - self.last_probe_detect >= interval or relevant_env != self.gui_env_values:
             self.last_probe_detect = now
-            env = gui_env()
             command = detect_probe(env)
-            if command != self.gui_command:
+            if command != self.gui_command or relevant_env != self.gui_env_values:
                 if self.gui is not None:
                     self.gui.stop(join_timeout=0)
                 self.gui_command, self.gui = command, None
+                self.gui_env_values = relevant_env
                 if command:
                     self.gui = GuiMonitor(
                         command,
@@ -322,9 +389,14 @@ class Daemon:
         self.recorder.write("start", {"version": _version()})
         self.start_kernel_follower()
         self.start_smart_thread()
+        self.start_background_threads()
         log("bắt đầu theo dõi (mỗi {} giây)".format(self.config["interval_seconds"]))
         try:
             while not self.stop_event.is_set():
+                if self.reload_event.is_set():
+                    self.reload_event.clear()
+                    self.config_mtime = self._config_mtime()
+                    self.reload()
                 mtime = self._config_mtime()
                 if mtime != self.config_mtime:
                     self.config_mtime = mtime
@@ -333,7 +405,7 @@ class Daemon:
                     self.tick(time.monotonic())
                 except Exception as error:  # một vòng lỗi không được giết daemon
                     log(f"lỗi vòng đo: {error!r}")
-                self.stop_event.wait(self.next_wait)
+                self.reload_event.wait(self.next_wait)
         finally:
             if self.follower is not None:
                 try:
@@ -344,6 +416,10 @@ class Daemon:
                 self.gui.stop(join_timeout=0)
             if self.heartbeat is not None:
                 self.heartbeat.stop()  # watchdog thấy "stopped" → không coi là giao diện treo
+            if self.heartbeat_thread is not None:
+                self.heartbeat_thread.join(timeout=2)
+            if self.maintenance_thread is not None:
+                self.maintenance_thread.join(timeout=2)
             self.recorder.write("stop")
             self.recorder.close()
             log("đã dừng")
@@ -361,7 +437,7 @@ def run_daemon():
     cfg, error = config_mod.load_config()
     if error:
         log(error)
-    lock_path = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "pc-health-watch.lock")
+    lock_path = os.path.join(util.runtime_dir(), "pc-health-watch.lock")
     lock = open(lock_path, "w")
     try:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -369,8 +445,8 @@ def run_daemon():
         log("daemon đã đang chạy")
         return 0
     daemon = Daemon(cfg)
-    signal.signal(signal.SIGTERM, lambda *_: daemon.stop_event.set())
-    signal.signal(signal.SIGINT, lambda *_: daemon.stop_event.set())
-    signal.signal(signal.SIGHUP, lambda *_: daemon.reload())
+    signal.signal(signal.SIGTERM, lambda *_: (daemon.stop_event.set(), daemon.reload_event.set()))
+    signal.signal(signal.SIGINT, lambda *_: (daemon.stop_event.set(), daemon.reload_event.set()))
+    signal.signal(signal.SIGHUP, lambda *_: daemon.reload_event.set())
     daemon.run()
     return 0

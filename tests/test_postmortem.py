@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime
 
 from healthwatch import postmortem
 
@@ -16,6 +17,19 @@ class PostmortemTest(unittest.TestCase):
         self.assertEqual(result[0]["index"], -1)
         self.assertEqual(result[0]["boot_id"], "2f3c0000111122223333abcdef0000a1")
         self.assertEqual(len(result), 2)
+
+    def test_list_boots_uses_c_locale_and_space_separated_systemd_255(self):
+        calls = []
+        text = "  -1 b7a7ff31a17544aea0d82dffb873d118 Thu 2026-12-03 17:17:13 +07 Thu 2026-12-03 17:31:19 +07\n"
+
+        def runner(command, env=None):
+            calls.append(env)
+            return 0, text
+
+        result = postmortem.list_boots(runner)
+        self.assertEqual(result[0]["first"], "Thu 2026-12-03 17:17:13 +07")
+        self.assertEqual(result[0]["last"], "Thu 2026-12-03 17:31:19 +07")
+        self.assertEqual(calls[0]["LC_ALL"], "C")
 
     def test_shutdown_cases(self):
         self.assertIsNone(postmortem.shutdown_was_clean(""))
@@ -67,6 +81,108 @@ class PostmortemTest(unittest.TestCase):
 
 
 class ReviewFixesTest(unittest.TestCase):
+    def test_short_thermal_spike_is_info_only(self):
+        report = postmortem.analyze(
+            [{"type": "sample", "ts": 5, "thermal": [{"label": "core", "temp_c": 90}], "cpu": {"percent": 4}}],
+            [],
+            True,
+        )
+        finding = next(item for item in report["findings"] if "Nhiệt độ" in item["text"])
+        self.assertEqual(finding["severity"], "info")
+        self.assertNotIn("Quá nhiệt", finding["text"])
+
+    def test_sustained_thermal_and_kernel_thermal(self):
+        samples = [{"type": "sample", "ts": ts, "thermal": [{"label": "core", "temp_c": 91}]} for ts in (0, 5, 10)]
+        report = postmortem.analyze(samples, [], False)
+        self.assertTrue(
+            any(item["severity"] == "critical" and "Quá nhiệt" in item["text"] for item in report["findings"])
+        )
+        report = postmortem.analyze(
+            [{"type": "sample", "ts": 0, "thermal": [{"label": "core", "temp_c": 91}]}],
+            [{"category": "thermal", "severity": "critical", "summary": "CPU quá nóng"}],
+            True,
+        )
+        self.assertTrue(
+            any(
+                item["severity"] == "critical" and "Kernel ghi nhận quá nhiệt" in item["text"]
+                for item in report["findings"]
+            )
+        )
+
+    def test_clean_report_heading_and_metric_downgrade(self):
+        report = postmortem.analyze([{"type": "sample", "ts": 0, "memory": {"used_percent": 97}}], [], True)
+        self.assertEqual(report["findings"][0]["severity"], "warning")
+        self.assertIn("Ghi nhận:", postmortem.format_report(report))
+        self.assertNotIn("Nguyên nhân khả dĩ:", postmortem.format_report(report))
+
+    def test_gpu_brand_and_process_are_reported(self):
+        cases = (
+            ("Intel", "i915 0000:00:02.0: [drm] GPU HANG", "Intel (i915)"),
+            ("AMD", "amdgpu: GPU fault detected", "AMD (amdgpu)"),
+            ("NVIDIA", "NVRM: Xid (PCI:0000:01:00): 79", "NVIDIA"),
+        )
+        for _, line, label in cases:
+            with self.subTest(label=label):
+                report = postmortem.analyze(
+                    [], [{"category": "gpu", "severity": "critical", "summary": "GPU lỗi", "line": line}], True
+                )
+                texts = [finding["text"] for finding in report["findings"]]
+                self.assertTrue(any(label in text for text in texts))
+
+        report = postmortem.analyze(
+            [],
+            [
+                {
+                    "category": "gpu",
+                    "severity": "critical",
+                    "summary": "GPU Intel bị treo (GPU HANG)",
+                    "line": "2026-12-03T16:54:26+0700 host kernel: i915: GPU HANG in CanvasRenderer [19820]",
+                }
+            ],
+            True,
+        )
+        self.assertIn("CanvasRenderer", report["findings"][-1]["text"])
+
+    def test_gpu_hang_is_primary_cause_and_suppresses_low_io(self):
+        event_time = datetime.fromisoformat("2026-12-03T16:54:26+07:00").timestamp()
+        report = postmortem.analyze(
+            [
+                {
+                    "type": "sample",
+                    "ts": event_time - 3,
+                    "io": [{"util_percent": 10}],
+                    "cpu": {"iowait_percent": 2},
+                    "pressure": {"io": {"full_avg10": 80}},
+                }
+            ],
+            [
+                {
+                    "category": "gpu",
+                    "severity": "critical",
+                    "summary": "GPU Intel bị treo (GPU HANG)",
+                    "line": "2026-12-03T16:54:26+0700 host kernel: i915: GPU HANG in CanvasRenderer [19820]",
+                }
+            ],
+            False,
+        )
+        self.assertEqual(report["likely_cause"], "gpu_hang")
+        self.assertTrue(report["findings"][0]["text"].startswith("Máy đơ do GPU treo"))
+        self.assertFalse(any("Nghi SSD/ổ đĩa chậm" in finding["text"] for finding in report["findings"]))
+
+    def test_gpu_hang_requires_unclean_and_recent_event(self):
+        event_time = datetime.fromisoformat("2026-12-03T16:54:26+07:00").timestamp()
+        event = {
+            "category": "gpu",
+            "severity": "critical",
+            "summary": "GPU Intel bị treo (GPU HANG)",
+            "line": "2026-12-03T16:54:26+0700 host kernel: i915: GPU HANG",
+        }
+        clean_report = postmortem.analyze([{"type": "sample", "ts": event_time}], [event], True)
+        self.assertIsNone(clean_report["likely_cause"])
+        old_report = postmortem.analyze([{"type": "sample", "ts": event_time + 121}], [event], False)
+        self.assertIsNone(old_report["likely_cause"])
+        self.assertFalse(any("Máy đơ do GPU treo" in finding["text"] for finding in old_report["findings"]))
+
     def test_stopped_target_is_not_clean(self):
         text = "x\nsystemd[1]: Stopped target Sound Card.\npulseaudio: Shutting down.\nkernel: usb 1-1: disconnect"
         self.assertFalse(postmortem.shutdown_was_clean(text))
@@ -77,6 +193,21 @@ class ReviewFixesTest(unittest.TestCase):
         ]
         texts = [f["text"] for f in postmortem.analyze(samples, [], False)["findings"]]
         self.assertEqual(sum("read-only" in t for t in texts), 1)
+
+    def test_small_partition_uses_percentage_for_postmortem(self):
+        samples = [
+            {
+                "type": "sample",
+                "ts": 1000,
+                "disks": [{"mount": "/boot", "used_percent": 97, "free_gb": 0.03}],
+            }
+        ]
+        report = postmortem.analyze(samples, [], False)
+        self.assertNotIn("disks.min_free_gb", report["peaks"])
+        self.assertFalse(any("Đĩa gần đầy" in item["text"] for item in report["findings"]))
+        samples[0]["disks"][0]["used_percent"] = 98
+        report = postmortem.analyze(samples, [], False)
+        self.assertTrue(any("Đĩa gần đầy" in item["text"] for item in report["findings"]))
 
     def test_kernel_finding_has_example(self):
         events = [{"category": "disk", "severity": "critical", "summary": "Lỗi I/O trên sda"}]
@@ -111,9 +242,32 @@ class ReviewFixesTest(unittest.TestCase):
                 )
             report = postmortem.build_report(-1, d, runner=runner, classify=lambda line: None)
         self.assertEqual(report["blackbox_records"], 2)
-        self.assertFalse(report["clean"])  # có start, không có stop
+        self.assertIsNone(report["clean"])  # có start, không có stop và journal không đọc được
         self.assertTrue(any("GPU" in f["text"] for f in report["findings"]))
         self.assertIn("BÁO CÁO", postmortem.format_report(report))
+
+    def test_build_report_only_last_record_can_prove_clean_shutdown(self):
+        boot = "0123456789abcdef0123456789abcdef"
+
+        def runner(command, timeout=5):
+            if "--list-boots" in command:
+                return 0, " -1 %s Mon 2026-11-23 08:01:02 +07—Mon 2026-11-23 17:44:10 +07\n" % boot
+            return 1, ""
+
+        def make_report(records):
+            with tempfile.TemporaryDirectory() as directory:
+                path = os.path.join(directory, "blackbox-2026-11-23.jsonl")
+                with open(path, "w", encoding="utf-8") as stream:
+                    for record in records:
+                        stream.write(json.dumps(dict(record, boot_id=boot)) + "\n")
+                return postmortem.build_report(-1, directory, runner=runner, classify=lambda line: None)
+
+        self.assertTrue(
+            make_report([{"type": "start", "ts": 1_700_000_001}, {"type": "stop", "ts": 1_700_000_002}])["clean"]
+        )
+        self.assertIsNone(
+            make_report([{"type": "stop", "ts": 1_700_000_001}, {"type": "start", "ts": 1_700_000_002}])["clean"]
+        )
 
 
 if __name__ == "__main__":

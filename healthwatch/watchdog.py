@@ -39,12 +39,18 @@ DEFAULTS = {
     "memory_full_stall_percent": 50,  # % thời gian MỌI tác vụ chờ RAM (cửa sổ 10 s)
     "io_full_stall_percent": 80,  # % thời gian MỌI tác vụ chờ ổ đĩa
     "gui_hang_seconds": 45,  # thăm dò giao diện timeout liên tục bấy lâu
+    # GPU treo: kernel báo GPU HANG/Xid/ring timeout trong cửa sổ này VÀ phiên người dùng kẹt
+    # (nhịp tim ngừng dù daemon còn sống, hoặc thăm dò giao diện timeout)
+    "gpu_hang_window_seconds": 180,
+    "gpu_action_after_seconds": 120,  # GPU treo hiếm khi tự hồi phục: hành động sớm hơn
+    "gui_trigger_requires_corroboration": True,
 }
 
 SIGNAL_TEXT = {
     "memory": "hết RAM — hệ thống thrashing",
     "io": "ổ đĩa treo — mọi tác vụ chờ I/O",
-    "gui": "giao diện (gnome-shell/X) không phản hồi",
+    "gui": "giao diện (compositor) không phản hồi",
+    "gpu": "GPU treo — phiên người dùng kẹt chờ driver đồ họa",
 }
 
 
@@ -63,13 +69,17 @@ def load_config(path=CONFIG_PATH):
         config["action"] = raw["action"]
     for key in DEFAULTS:
         value = raw.get(key)
-        if isinstance(DEFAULTS[key], int) and isinstance(value, (int, float)) and not isinstance(value, bool):
+        if isinstance(DEFAULTS[key], bool) and isinstance(value, bool):
+            config[key] = value
+        elif isinstance(DEFAULTS[key], int) and isinstance(value, (int, float)) and not isinstance(value, bool):
             if value >= 0:
                 config[key] = value
     # chặn cấu hình nguy hiểm: không cho tắt máy sớm hơn 60 s hoặc phát hiện dưới 10 s
     config["action_after_seconds"] = max(60, config["action_after_seconds"])
     config["detect_seconds"] = max(10, config["detect_seconds"])
     config["recover_seconds"] = max(5, config["recover_seconds"])
+    config["gpu_action_after_seconds"] = max(60, config["gpu_action_after_seconds"])
+    config["gpu_hang_window_seconds"] = max(30, config["gpu_hang_window_seconds"])
     return config
 
 
@@ -256,6 +266,14 @@ class FreezeDetector:
     def elapsed(self, now):
         return 0.0 if self.freeze_start is None else now - self.freeze_start
 
+    def deadline(self, reasons=None):
+        """Số giây (tính từ lúc dấu hiệu bắt đầu) tới khi hành động; GPU treo dùng thời hạn ngắn hơn."""
+        reasons = self.reasons if reasons is None else reasons
+        seconds = self.config["action_after_seconds"]
+        if "gpu" in reasons:
+            seconds = min(seconds, self.config.get("gpu_action_after_seconds", seconds))
+        return seconds
+
     def update(self, signals, now):
         cfg = self.config
         out = []
@@ -290,10 +308,11 @@ class FreezeDetector:
             if elapsed >= oom_after * (self.oom_kills + 1):
                 self.oom_kills += 1
                 out.append(("oom_kill", self.oom_kills))
-        if not self.report_done and elapsed >= cfg["action_after_seconds"] - 20:
+        deadline = self.deadline()
+        if not self.report_done and elapsed >= deadline - 20:
             self.report_done = True
             out.append(("report", None))
-        if not self.action_done and elapsed >= cfg["action_after_seconds"]:
+        if not self.action_done and elapsed >= deadline:
             self.action_done = True
             out.append(("action", None))
         return out
@@ -368,28 +387,64 @@ class Watchdog:
         self.processes = None
         self.last_proc_scan = -1e9
         self.gui_hung = None
+        self.heartbeat_stuck = None
+        self.gui_failing = None
+        self.last_gpu = None  # mono của sự kiện kernel GPU critical gần nhất
+        self.gpu_event = None
         self.actions = []  # lịch sử việc đã làm trong đợt đơ hiện tại
         self.stop_event = threading.Event()
         self._writer = None
 
     # -- tín hiệu
+    def _track_gpu(self):
+        if self.kmsg is None:
+            return
+        for event in self.kmsg.events:
+            if event.get("category") == "gpu" and event.get("severity") == "critical":
+                mono = event.get("mono")
+                if isinstance(mono, (int, float)) and (self.last_gpu is None or mono > self.last_gpu):
+                    self.last_gpu = mono
+                    self.gpu_event = event
+
+    def gpu_armed(self, now):
+        """Kernel vừa báo GPU treo, hoặc đang trong đợt đơ vì GPU (khi đó không hết hạn theo cửa sổ)."""
+        if self.detector.frozen and "gpu" in self.detector.reasons:
+            return True
+        return self.last_gpu is not None and now - self.last_gpu <= self.config["gpu_hang_window_seconds"]
+
     def signals(self, now):
         cfg = self.config
         mem = self.psi.percent("memory", "full")
         io = self.psi.percent("io", "full")
-        gui = False
-        if self.gui_hung is not None:
-            for heartbeat in self.heartbeats():
-                try:
-                    if self.gui_hung(heartbeat, now, cfg["gui_hang_seconds"]):
-                        gui = True
-                except Exception:
-                    pass
+        self._track_gpu()
+        try:
+            heartbeats = list(self.heartbeats())
+        except Exception:
+            heartbeats = []
+        gui = stuck = failing = False
+        for heartbeat in heartbeats:
+            try:
+                if self.gui_hung is not None and self.gui_hung(heartbeat, now, cfg["gui_hang_seconds"]):
+                    gui = True
+                if self.heartbeat_stuck is not None and self.heartbeat_stuck(heartbeat, now):
+                    stuck = True
+                if self.gui_failing is not None and self.gui_failing(heartbeat, now):
+                    failing = True
+            except Exception:
+                pass
+        gpu = self.gpu_armed(now) and (stuck or failing)
+        if cfg.get("gui_trigger_requires_corroboration", False):
+            gui = gui and (
+                (mem is not None and mem >= cfg["memory_full_stall_percent"] / 2.0)
+                or (io is not None and io >= cfg["io_full_stall_percent"] / 2.0)
+                or (self.last_gpu is not None and now - self.last_gpu <= cfg["gpu_hang_window_seconds"])
+            )
         return {
             "memory": mem is not None and mem >= cfg["memory_full_stall_percent"],
             "io": io is not None and io >= cfg["io_full_stall_percent"],
             "gui": gui,
-        }, {"memory_full": mem, "io_full": io}
+            "gpu": gpu,
+        }, {"memory_full": mem, "io_full": io, "heartbeat_stuck": stuck}
 
     def note(self, message, level=4):
         self.log(message)
@@ -412,6 +467,7 @@ class Watchdog:
             "actions": list(self.actions),
             "processes": self.processes,
             "kernel_events": list(self.kmsg.events) if self.kmsg is not None else [],
+            "gpu_event": self.gpu_event,
             "samples": list(self.samples)[-300:],
             "config": self.config,
         }
@@ -473,7 +529,7 @@ class Watchdog:
                 "nghi máy đơ ({}); sẽ {} sau {} s nếu không hồi phục [mode={}]".format(
                     ", ".join(SIGNAL_TEXT.get(r, r) for r in arg),
                     "tắt máy" if cfg["action"] == "poweroff" else "khởi động lại",
-                    int(cfg["action_after_seconds"] - self.detector.elapsed(now)),
+                    int(self.detector.deadline() - self.detector.elapsed(now)),
                     cfg["mode"],
                 ),
                 level=3,
@@ -609,9 +665,9 @@ def main(argv=None):
         from .collectors.kernel_log import classify
     except ImportError as error:
         _log(f"không có kernel_log: {error}")
-    gui_hung = read_all = None
+    gui_hung = read_all = heartbeat_stuck = gui_failing = None
     try:
-        from .heartbeat import gui_hung
+        from .heartbeat import gui_failing, gui_hung, heartbeat_stuck
         from .heartbeat import read_all_heartbeats as read_all
     except ImportError as error:
         _log(f"không có heartbeat (bỏ tín hiệu giao diện): {error}")
@@ -633,13 +689,14 @@ def main(argv=None):
 
     watchdog = Watchdog(config, kmsg=Kmsg(classify), heartbeats=read_all, log=_log)
     watchdog.gui_hung = gui_hung
+    watchdog.heartbeat_stuck = heartbeat_stuck
+    watchdog.gui_failing = gui_failing
     watchdog.warm_up()
     signal.signal(signal.SIGTERM, lambda *_: watchdog.stop_event.set())
     signal.signal(signal.SIGINT, lambda *_: watchdog.stop_event.set())
     _log(
-        "bắt đầu: mode={mode}, {action} sau {action_after_seconds} s đơ, phát hiện sau {detect_seconds} s".format(
-            **config
-        )
+        "bắt đầu: mode={mode}, {action} sau {action_after_seconds} s đơ ({gpu_action_after_seconds} s nếu GPU treo), "
+        "phát hiện sau {detect_seconds} s".format(**config)
     )
     if watchdog.kmsg is not None:
         watchdog.kmsg.write("watchdog bắt đầu (mode={})".format(config["mode"]), 6)

@@ -12,6 +12,9 @@ _FILESYSTEMS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "vfat", "exfat",
 _PHYSICAL_DISK = re.compile(r"^(?:sd[a-z]+|nvme\d+n\d+|vd[a-z]+|mmcblk\d+)$")
 
 
+THROTTLE_WINDOW = 600  # giây
+
+
 def _number(value, default=None):
     try:
         return float(value)
@@ -34,6 +37,9 @@ class SystemCollector:
         self._proc_prev = {}
         self._cpu_count = 1
         self.clock = time.monotonic
+        self._failed_units_at = None
+        self._failed_units_cache = []
+        self._throttle_samples = []  # [(mono, tổng ms bị hạ xung của gói nặng nhất)] trong cửa sổ THROTTLE_WINDOW
 
     def _read(self, *parts):
         return util.read_text(util.proc_path(self.root, *parts), "")
@@ -147,7 +153,9 @@ class SystemCollector:
                         "device": device,
                         "fstype": fstype,
                         "used_percent": _round(used),
+                        "total_gb": round(total / (1024.0**3), 3),
                         "free_gb": _round(free / (1024.0**3)),
+                        "free_mb": round(free / (1024.0**2), 1) if total < 2 * 1024**3 else None,
                         "readonly": "ro" in options.split(","),
                     }
                 )
@@ -195,6 +203,78 @@ class SystemCollector:
                 )
         self._io_prev = current
         return result
+
+    def _battery(self):
+        result = []
+        adapters = glob.glob(util.proc_path(self.root, "sys/class/power_supply/A*/online"))
+        ac_online = any(util.read_text(path, "") == "1" for path in adapters)
+        for directory in glob.glob(util.proc_path(self.root, "sys/class/power_supply/BAT*")):
+            full = _number(util.read_text(os.path.join(directory, "energy_full"), ""))
+            full = full if full is not None else _number(util.read_text(os.path.join(directory, "charge_full"), ""))
+            design = _number(util.read_text(os.path.join(directory, "energy_full_design"), ""))
+            design = (
+                design
+                if design is not None
+                else _number(util.read_text(os.path.join(directory, "charge_full_design"), ""))
+            )
+            result.append(
+                {
+                    "name": os.path.basename(directory),
+                    "capacity_percent": _number(util.read_text(os.path.join(directory, "capacity"), "")),
+                    "status": util.read_text(os.path.join(directory, "status"), ""),
+                    "wear_percent": None if not full or not design else round(full * 100.0 / design, 1),
+                    "ac_online": ac_online,
+                }
+            )
+        return result
+
+    def _failed_units(self):
+        now = time.monotonic()
+        if self._failed_units_at is not None and now - self._failed_units_at < 600:
+            return self._failed_units_cache
+        units = []
+        for command in (
+            ["systemctl", "--failed", "--plain", "--no-legend"],
+            ["systemctl", "--user", "--failed", "--plain", "--no-legend"],
+        ):
+            code, output = util.run(command, timeout=5)
+            if code == 0:
+                units.extend(line.split()[0] for line in output.splitlines() if line.split())
+        self._failed_units_at, self._failed_units_cache = now, sorted(set(units))
+        return self._failed_units_cache
+
+    def _thermal_throttle(self):
+        """% thời gian gói CPU bị hạ xung vì nhiệt trong ~10 phút qua.
+
+        Không dùng *_throttle_count: mỗi lần chạm ngưỡng PROCHOT dù chỉ vài ms cũng +1, và bộ đếm của GÓI lặp lại ở
+        mọi lõi (laptop 16 luồng: ~100 lần/phút khi gần như rảnh nhưng tổng chỉ vài giây bị hạ xung mỗi giờ).
+        Dùng package_throttle_total_time_ms, mỗi gói (physical_package_id) đọc một lần.
+        """
+        packages = {}
+        for directory in glob.glob(util.proc_path(self.root, "sys/devices/system/cpu/cpu[0-9]*")):
+            value = _number(
+                util.read_text(os.path.join(directory, "thermal_throttle/package_throttle_total_time_ms"), "")
+            )
+            if value is None:
+                continue
+            package = util.read_text(os.path.join(directory, "topology/physical_package_id"), "").strip() or "0"
+            packages[package] = max(packages.get(package, 0), int(value))
+        if not packages:
+            return {}
+        now = self.clock()
+        total_ms = max(packages.values())
+        samples = [item for item in self._throttle_samples if now - item[0] <= THROTTLE_WINDOW and item[1] <= total_ms]
+        samples.append((now, total_ms))
+        self._throttle_samples = samples
+        span = now - samples[0][0]
+        if span < 60:  # chưa đủ dữ liệu để nói "kéo dài"
+            return {"throttled_ms": total_ms, "throttled_percent": None, "window_seconds": round(span)}
+        percent = (total_ms - samples[0][1]) / (span * 1000.0) * 100.0
+        return {
+            "throttled_ms": total_ms,
+            "throttled_percent": round(min(100.0, percent), 1),
+            "window_seconds": round(span),
+        }
 
     def _thermal(self):
         result = []
@@ -294,6 +374,9 @@ class SystemCollector:
             "disks": self._disks(),
             "io": self._diskstats(),
             "thermal": self._thermal(),
+            "battery": self._battery(),
+            "failed_units": self._failed_units(),
+            "thermal_throttle": self._thermal_throttle(),
             "top": self._top(cpu_delta),
         }
 

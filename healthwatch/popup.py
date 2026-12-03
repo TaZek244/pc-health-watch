@@ -8,6 +8,7 @@ Chỉ một popup tại một thời điểm: popup mới thay nội dung popup 
 import argparse
 import fcntl
 import os
+import shutil
 import sys
 
 CSS = b"""
@@ -17,6 +18,25 @@ window.hw-popup { background-color: #1e1e24; border: 3px solid #e5484d; border-r
 .hw-hint { color: #9a9aa5; font-size: 11px; }
 button.hw-btn { padding: 6px 16px; }
 """
+
+
+def monitor_command(which=shutil.which, environ=None):
+    """Chọn lệnh mở trình xem tiến trình, không phụ thuộc GTK để dễ kiểm thử."""
+    environ = os.environ if environ is None else environ
+    for program in ("gnome-system-monitor", "missioncenter", "plasma-systemmonitor"):
+        if which(program):
+            return [program]
+    terminals = []
+    if environ.get("TERMINAL"):
+        terminals.append(environ["TERMINAL"])
+    terminals.extend(("kitty", "foot", "alacritty", "ghostty", "konsole", "xterm", "x-terminal-emulator"))
+    for terminal in terminals:
+        executable = terminal if os.path.basename(terminal) == terminal else terminal.split()[0]
+        if which(executable):
+            for tool in ("btop", "htop", "top"):
+                if which(tool):
+                    return [executable, "-e", tool]
+    return None
 
 
 def parse_args(argv):
@@ -29,7 +49,9 @@ def parse_args(argv):
 
 def main(argv):
     args = parse_args(argv)
-    runtime = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+    from healthwatch import util
+
+    runtime = util.runtime_dir()
     lock = open(os.path.join(runtime, "pc-health-watch-popup.lock"), "w")
     try:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -76,16 +98,12 @@ def main(argv):
     buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
 
     def open_monitor(_button):
-        for command in (
-            ["gnome-system-monitor", "-p"],
-            ["gnome-system-monitor"],
-            ["x-terminal-emulator", "-e", "htop"],
-        ):
+        command = monitor_command()
+        if command:
             try:
                 GLib.spawn_async(command, flags=GLib.SpawnFlags.SEARCH_PATH)
-                break
             except GLib.Error:
-                continue
+                pass
         Gtk.main_quit()
 
     monitor = Gtk.Button(label="Mở System Monitor")

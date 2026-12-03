@@ -318,5 +318,23 @@ class GuiHungTest(unittest.TestCase):
         self.assertIs(hb.gui_hung(None, now_mono=1010.0), False)
 
 
+class GpuHelpersTest(unittest.TestCase):
+    def test_heartbeat_stuck(self):
+        from healthwatch.heartbeat import heartbeat_stuck
+
+        self.assertTrue(heartbeat_stuck({"status": "running", "mono": 100.0}, 131.0))
+        self.assertFalse(heartbeat_stuck({"status": "running", "mono": 100.0}, 129.0))
+        self.assertFalse(heartbeat_stuck({"status": "stopped", "mono": 100.0}, 500.0))
+        self.assertFalse(heartbeat_stuck({"status": "running", "mono": "x"}, 500.0))
+        self.assertFalse(heartbeat_stuck(None, 500.0))
+
+    def test_gui_failing(self):
+        from healthwatch.heartbeat import gui_failing
+
+        self.assertTrue(gui_failing({"status": "running", "gui": False, "mono": 100.0}, 110.0))
+        self.assertFalse(gui_failing({"status": "running", "gui": None, "mono": 100.0}, 110.0))
+        self.assertFalse(gui_failing({"status": "running", "gui": False, "mono": 100.0}, 200.0))
+
+
 if __name__ == "__main__":
     unittest.main()

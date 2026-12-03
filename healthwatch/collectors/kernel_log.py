@@ -165,6 +165,24 @@ PATTERNS = [
         "Lỗi hệ thống tệp BTRFS",
     ),
     (
+        re.compile(r"BTRFS critical", re.IGNORECASE),
+        "filesystem",
+        "critical",
+        "Lỗi nghiêm trọng hệ thống tệp BTRFS",
+    ),
+    (
+        re.compile(r"FAT-fs\s*\((?P<dev>[^)]+)\):.*(?:error|Filesystem has been set read-only)", re.IGNORECASE),
+        "filesystem",
+        "critical",
+        "Lỗi hệ thống tệp FAT trên {dev}",
+    ),
+    (
+        re.compile(r"Filesystem has been set read-only", re.IGNORECASE),
+        "filesystem",
+        "critical",
+        "Hệ thống tệp chuyển sang chỉ đọc",
+    ),
+    (
         re.compile(
             r"XFS \((?P<dev>[^)]+)\):\s*Corruption",
             re.IGNORECASE,
@@ -294,6 +312,36 @@ PATTERNS = [
         "GPU Intel bị treo (GPU HANG)",
     ),
     (
+        re.compile(r"i915\s+\S+:\s*\[drm\]\s*Resetting chip for stopped heartbeat on rcs0", re.IGNORECASE),
+        "gpu",
+        "critical",
+        "GPU Intel reset vì heartbeat rcs0 dừng",
+    ),
+    (
+        re.compile(r"Resetting\s+\S+\s+for preemption time out", re.IGNORECASE),
+        "gpu",
+        "critical",
+        "GPU reset vì preemption timeout",
+    ),
+    (
+        re.compile(r"\[drm\]\s+\*ERROR\*.*reset request timed out", re.IGNORECASE),
+        "gpu",
+        "critical",
+        "GPU reset request bị timeout",
+    ),
+    (
+        re.compile(r"xe\s+\S+:\s*\[drm\].*GT.*(?:reset|hang)", re.IGNORECASE),
+        "gpu",
+        "critical",
+        "GPU Intel xe báo GT reset/hang",
+    ),
+    (
+        re.compile(r"amdgpu.*ring\s+\S+\s+timeout", re.IGNORECASE),
+        "gpu",
+        "critical",
+        "GPU AMD ring timeout",
+    ),
+    (
         re.compile(r"nouveau.*fifo:\s*SCHED_ERROR", re.IGNORECASE),
         "gpu",
         "critical",
@@ -301,7 +349,7 @@ PATTERNS = [
     ),
     (
         # Mẫu chung phải đứng sau các mẫu DRM cụ thể ở trên.
-        re.compile(r"\[drm:[^\]]+\].*\*ERROR\*", re.IGNORECASE),
+        re.compile(r"(?:\[drm:[^\]]+\]|\[drm\]).*\*ERROR\*", re.IGNORECASE),
         "gpu",
         "warning",
         "Lỗi DRM/GPU",

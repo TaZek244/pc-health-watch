@@ -3,15 +3,36 @@
 import glob
 import json
 import os
+import re
 
 from healthwatch import util
+
+ALLOWED_DEVICE_PATTERNS = (
+    re.compile(r"sd[a-z]$"),
+    re.compile(r"sd[a-z][a-z]$"),
+    re.compile(r"nvme[0-9]n[0-9]$"),
+    re.compile(r"nvme[0-9][0-9]n[0-9]$"),
+    re.compile(r"nvme[0-9]n[0-9][0-9]$"),
+)
+
+
+def allowed_device_name(name):
+    return any(pattern.fullmatch(name) for pattern in ALLOWED_DEVICE_PATTERNS)
+
+
+class SmartPermissionError(RuntimeError):
+    """smartctl bị từ chối vì quyền sudo hoặc thiết bị không được phép."""
+
+
+class SmartTransientError(RuntimeError):
+    """Lỗi tạm thời khi đọc SMART, cần thử lại ở lần tiếp theo."""
 
 
 def list_disks(root="/"):
     result = []
     for path in sorted(glob.glob(util.proc_path(root, "sys/block/*"))):
         name = os.path.basename(path)
-        if name.startswith(("loop", "ram", "zram", "dm-", "sr")):
+        if not allowed_device_name(name):
             continue
         result.append("/dev/" + name)
     return result
@@ -28,6 +49,26 @@ def _attr(attrs, number):
     return None
 
 
+def _temperature_attr(attrs):
+    for item in attrs or []:
+        if item.get("id") != 194:
+            continue
+        raw = item.get("raw") or {}
+        value = raw.get("value", item.get("value"))
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            value = None
+        if value is not None and value > 200:
+            text = raw.get("string") or ""
+            try:
+                return int(str(text).split()[0])
+            except (IndexError, TypeError, ValueError):
+                return value & 0xFF
+        return value
+    return None
+
+
 def parse_smart_json(data):
     nvme = data.get("nvme_smart_health_information_log", {})
     attrs = data.get("ata_smart_attributes", {}).get("table", [])
@@ -36,7 +77,7 @@ def parse_smart_json(data):
     if temp is None:
         temp = data.get("temperature", {}).get("current")
     model = data.get("model_name") or data.get("product") or data.get("model_number") or ""
-    sata_temp = _attr(attrs, 194)
+    sata_temp = _temperature_attr(attrs)
     if temp is None:
         temp = sata_temp
     result = {
@@ -82,8 +123,15 @@ def read_smart(device, use_sudo=True, runner=util.run):
     command = ["smartctl", "-j", "-a", device]
     if use_sudo and hasattr(os, "geteuid") and os.geteuid() != 0:
         command = ["sudo", "-n"] + command
-    code, output = runner(command)
+    try:
+        code, output = runner(command, timeout=15)
+    except TypeError:
+        code, output = runner(command)
     if not output:
+        if code == 1:
+            raise SmartPermissionError("smartctl cần sudo không mật khẩu hoặc thiết bị chưa được cấp quyền")
+        if code != 0:
+            raise SmartTransientError("smartctl lỗi tạm thời hoặc hết thời gian chờ")
         return None
     try:
         data = json.loads(output)
@@ -108,4 +156,18 @@ def available():
 def read_all(root="/", use_sudo=True, runner=util.run):
     if not available():
         return []  # không gọi sudo vô ích: mỗi lần thất bại là một dòng "password is required" trong log
-    return [item for item in (read_smart(device, use_sudo, runner) for device in list_disks(root)) if item is not None]
+    results = []
+    transient = None
+    for device in list_disks(root):
+        try:
+            item = read_smart(device, use_sudo, runner)
+        except SmartPermissionError:
+            raise
+        except SmartTransientError as error:
+            transient = error
+            continue
+        if item is not None:
+            results.append(item)
+    if not results and transient is not None:
+        raise transient
+    return results

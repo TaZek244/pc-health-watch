@@ -15,7 +15,8 @@ Continuous Linux health monitoring with early alerts and a persistent black-box 
 - Linux with `systemd --user` and Python 3.8 or newer.
 - Normal installation: Python 3 only. `notify-send` (`libnotify-bin`) enables desktop notifications; `python3-gi` and `gir1.2-gtk-3.0` enable the critical GTK popup.
 - Optional SMART checks: `smartmontools`; passwordless sudo for the exact `smartctl -j -a` commands is configured by `./install.sh --smart-sudoers`.
-- Optional system setup: `earlyoom` (or `systemd-oomd`), persistent journald logs, kernel SysRq, and membership in `adm` improve diagnostics and recovery.
+- Optional system setup: `earlyoom` (or active `systemd-oomd`), persistent journald logs, kernel SysRq, and membership in
+  `adm` or `systemd-journal` improve diagnostics and recovery. The installer supports both `apt-get` and Arch `pacman`.
 
 ## Installation
 
@@ -93,10 +94,19 @@ Default alert thresholds are:
 | Memory PSI `full avg10` | 10% | 30% | 10 s |
 | I/O PSI `full avg10` | 30% | 60% | 20 s |
 | I/O latency | 300 ms | 1500 ms | 15 s |
-| Hottest temperature | 88°C | 97°C | 15 s |
+| Temperature (per sensor; sane `crit_c`) | `high_c` or `crit_c - 5` | sensor `crit_c` | 15 s |
 | Disk free space (on partitions at least 90% full) | 5 GB | 1 GB | immediate |
+| Battery wear | below 60% of design capacity | below 60% | once per day |
+| Battery not charging on AC | capacity below 95% | same | 5 min |
+| Failed systemd units | one or more unit names | same | immediate; checked every 10 min |
+| CPU thermal throttling (share of time the package was throttled, last 10 min) | 10% | 30% | 60 s |
 
-Kernel-log and SMART rules are enabled by default; SMART is checked every 60 minutes. Notifications are enabled, critical alerts repeat every 10 minutes, and sound is enabled by default. The daemon samples every 5 seconds. The black box stores a compact record every 30 seconds when the system is healthy and a full record on every sample under load (RAM ≥ 80%, swap ≥ 50%, rising PSI, high iowait, ≥ 85°C, or an active alert), continuing for 120 seconds after conditions clear. Storage defaults to 14 days and 200 MB.
+Kernel-log and SMART rules are enabled by default; SMART is checked every 60 minutes. Battery and thermal
+throttling are silently skipped when the relevant sysfs files are missing. Notifications are enabled, critical alerts
+repeat every 10 minutes, and sound is enabled by default. The daemon samples every 5 seconds. The black box stores
+a compact record every 30 seconds when the system is healthy and a full record on every sample under load (RAM ≥ 80%,
+swap ≥ 50%, rising PSI, high iowait, ≥ 85°C, or an active alert), continuing for 120 seconds after conditions clear.
+Storage defaults to 14 days and 200 MB.
 
 Example override:
 
@@ -110,7 +120,15 @@ Example override:
 }
 ```
 
+To send every alert (including recovery and informational alerts) to a custom desktop hook, set `notify.command` to a non-empty argv list. Each element supports `{severity}`, `{title}`, `{body}`, and `{tag}` placeholders:
+
+```json
+{"notify": {"command": ["my-notifier", "--level", "{severity}", "--title", "{title}", "{body}"]}}
+```
+
 The optional `actions.relieve_memory` safeguard is disabled by default. If enabled, memory PSI `full avg10` at least 40% for 15 seconds causes SIGTERM to the largest matching process owned by the current user, excluding `protect` names.
+
+Danh sách `protect` do người dùng cấu hình sẽ được cộng thêm vào danh sách mặc định; các tiến trình được bảo vệ mặc định luôn được giữ lại. Tên tiến trình được so sánh không phân biệt hoa thường.
 
 ## Uninstall
 

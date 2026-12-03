@@ -10,7 +10,7 @@ Khi máy Linux bị đơ cứng — chuột đứng yên, bàn phím không ăn,
 Giữ nút nguồn cắt điện đột ngột trong khi hệ điều hành hoàn toàn không hay biết. Ngược lại, **Freeze Watchdog** can thiệp theo quy trình có kiểm soát:
 
 - **Có cơ hội cứu sống máy mà không cần tắt:** Nếu nguyên nhân đơ là **thrashing RAM** (hết RAM, hệ thống kẹt cứng vì liên tục đẩy trang nhớ ra vào swap), ở giây thứ 60 watchdog sẽ kích hoạt `SysRq f` để gọi in-kernel **OOM Killer** tiêu diệt tiến trình ngốn RAM nhất. Trong đa số trường hợp, máy hồi phục ngay lập tức và bạn không mất phiên làm việc.
-- **Giảm tối đa rủi ro hỏng filesystem `ext4`:** Khi buộc phải tắt máy ở giây thứ 300, watchdog gửi lần lượt `SysRq s` (*sync* — đẩy toàn bộ dữ liệu bẩn từ page cache trong RAM xuống SSD) rồi `SysRq u` (*unmount/remount read-only* — chuyển mọi phân vùng sang chỉ-đọc) trước khi gọi `SysRq o` (*poweroff*) hoặc `SysRq b` (*reboot*).
+- **Giảm tối đa rủi ro hỏng filesystem `ext4`:** Khi buộc phải tắt hoặc khởi động lại máy ở giây thứ 300 (hoặc giây thứ 120 khi đơ do GPU treo), watchdog gửi lần lượt `SysRq s` (*sync* — đẩy toàn bộ dữ liệu bẩn từ page cache trong RAM xuống SSD) rồi `SysRq u` (*unmount/remount read-only* — chuyển mọi phân vùng sang chỉ-đọc) trước khi gọi `SysRq o` (*poweroff*) hoặc `SysRq b` (*reboot*). Vì ghi trực tiếp vào `/proc/sysrq-trigger`, thao tác này luôn thực thi được ngay cả khi có tiến trình kẹt ở trạng thái `D` (khác với `systemctl reboot`).
 - **Để lại báo cáo nguyên nhân chính xác:** Trước khi tắt máy, watchdog ghi lại báo cáo đóng băng (`freeze-YYYYmmdd-HHMMSS.json`) chứa chuỗi mẫu đo mỗi giây một lần trong suốt lúc máy đơ, danh sách top tiến trình và các sự kiện lỗi kernel. Khi bật máy lại, `healthwatch report` sẽ chỉ rõ tại sao lần boot trước bị treo.
 
 ### 1.2. Kiến trúc sống sót khi máy đang đơ
@@ -25,10 +25,10 @@ Khi máy đơ vì nghẽn RAM hoặc SSD treo I/O, một tiến trình thông th
   - Watchdog chỉ tương tác với các pseudo-filesystem nằm hoàn toàn trong RAM: đọc `/proc`, `/sys`, đọc `/dev/kmsg` (ring buffer log của kernel trong RAM), đọc file nhịp tim trên `tmpfs` (`/run/user/<uid>/...`), và ghi lệnh điều khiển vào `/proc/sysrq-trigger`.
   - Việc ghi `/proc/sysrq-trigger` bằng quyền `root` luôn hoạt động trực tiếp với kernel, **không phụ thuộc** giá trị sysctl `kernel.sysrq`.
 
-### 1.3. Ba tín hiệu phát hiện máy đơ
+### 1.3. Bốn tín hiệu phát hiện máy đơ
 Mỗi giây một lần, watchdog đọc trường `total=` (tổng số micro-giây bị nghẽn tích lũy) từ `/proc/pressure/memory` và `/proc/pressure/io` (Linux PSI — *Pressure Stall Information*), rồi tự tính tỉ lệ phần trăm thời gian hệ thống bị stall thực tế trên cửa sổ trượt **10 giây**.
 
-Máy bị coi là **bắt đầu đơ** khi **bất kỳ một** trong 3 tín hiệu sau duy trì liên tục từ `detect_seconds` trở lên (mặc định **30 giây**):
+Máy bị coi là **bắt đầu đơ** khi **bất kỳ một** trong 4 tín hiệu sau duy trì liên tục từ `detect_seconds` trở lên (mặc định **30 giây**):
 
 1. **Thrashing RAM (`memory full stall`):** Tỉ lệ `full` stall của `/proc/pressure/memory` ≥ **50%** thời gian (`memory_full_stall_percent`) liên tục ≥ 30s. Mọi tác vụ đều kẹt vì chờ cấp phát/swap trang nhớ.
 2. **Treo I/O (`io full stall`):** Tỉ lệ `full` stall của `/proc/pressure/io` ≥ **80%** thời gian (`io_full_stall_percent`) liên tục ≥ 30s. Toàn bộ hệ thống đứng chờ ổ đĩa phản hồi.
@@ -37,14 +37,20 @@ Máy bị coi là **bắt đầu đơ** khi **bất kỳ một** trong 3 tín hi
    - Với KDE Plasma (`KWin`), `Hyprland`, hoặc X server (`xset q`).
    - Kết quả được ghi vào file "nhịp tim" trên RAM tại `/run/user/<uid>/pc-health-watch-heartbeat.json` để watchdog hệ thống đọc.
    - **Quy tắc an toàn:** **CHỈ** khi lệnh thăm dò bị **TIMEOUT liên tục ≥ 45 giây** (`gui_hang_seconds`) thì mới tính là giao diện bị treo. Nếu giao diện không tồn tại, người dùng đã đăng xuất, hoặc đang ở TTY văn bản, trạng thái được ghi nhận là *"không biết"* và **không** kích hoạt cảnh báo đơ.
+4. **GPU treo, phiên người dùng kẹt (`gpu`):** Giải quyết tình huống thực tế mà 3 tín hiệu trên bỏ sót — chẳng hạn laptop GPU Intel ghi log `i915 ...: [drm] GPU HANG: ecode ..., in CanvasRenderer [pid]` nhiều lần liên tiếp rồi đứng máy. Khi đó các tiến trình kẹt ở trạng thái `D` (*uninterruptible sleep*) để chờ GPU chứ không chờ đĩa (NVMe vẫn rảnh với `util ~0,5%`, PSI `io full` chỉ khoảng 13–36% nên chưa chạm ngưỡng 80%), `journald` ngừng ghi, daemon người dùng cũng bị kẹt nên ngừng cập nhật file nhịp tim (thay vì kịp báo timeout thăm dò GUI), và bấm reboot thường (`systemctl reboot`) bị treo vì `systemd` chờ các tiến trình `D` không thể kill.
+   - **Điều kiện kích hoạt (cần đồng thời cả hai vế):**
+     1. Có sự kiện kernel GPU mức `critical` đọc từ `/dev/kmsg` trong vòng `gpu_hang_window_seconds` gần nhất (mặc định **180 giây**) — gồm `i915 GPU HANG`, `amdgpu` ring timeout / GPU fault, `NVIDIA Xid`, `GPU has fallen off the bus`, `nouveau SCHED_ERROR` — **hoặc** watchdog đang ở trong đợt đơ có lý do `gpu`; **VÀ**
+     2. Một file nhịp tim của daemon người dùng đã cũ hơn **30 giây** trong khi tiến trình ghi nó vẫn còn sống, **HOẶC** lệnh thăm dò giao diện đang thất bại bằng timeout.
+   - **Quy tắc an toàn:** Phải thỏa **cả hai điều kiện**. Nếu chỉ xảy ra `GPU HANG` nhưng driver reset thành công và nhịp tim vẫn tươi → **không** tính là đơ. Ngược lại, nếu nhịp tim cũ mà không có lỗi GPU trong `/dev/kmsg` → **không** tính (giữ nguyên quy tắc an toàn cũ).
+   - **Xác nhận và thời hạn rút ngắn:** Tín hiệu `gpu` vẫn phải duy trì liên tục đủ `detect_seconds` (**30 giây**) mới xác nhận. Khi lý do đơ có `gpu`, thời hạn hành động là `gpu_action_after_seconds` (mặc định **120 giây**, tối thiểu 60 giây) thay vì 300 giây, vì kiểu treo GPU này gần như không tự hồi phục; báo cáo đóng băng được ghi ở mốc `thời hạn − 20 giây` (mặc định **100 giây**).
 
-Ngoài ra, các sự kiện kernel nghiêm trọng đọc trực tiếp từ `/dev/kmsg` (như `soft lockup`, `hung task`, `GPU has fallen off the bus`, `NVMe timeout`…) được thu thập liên tục để đưa vào báo cáo làm bằng chứng chẩn đoán.
+Ngoài ra, các sự kiện kernel nghiêm trọng khác đọc trực tiếp từ `/dev/kmsg` (như `soft lockup`, `hung task`, `NVMe timeout`…) cũng được thu thập liên tục để đưa vào báo cáo làm bằng chứng chẩn đoán.
 
 ---
 
 ## 2. Sơ đồ dòng thời gian leo thang (Escalation Timeline)
 
-Thời điểm `t = 0s` là lúc dấu hiệu đơ **bắt đầu** (không phải lúc xác nhận). Nhờ vậy máy được tắt sau đúng 5 phút kể từ khi bắt đầu đơ — khớp với thói quen tự chờ ~5 phút rồi giữ nút nguồn.
+Thời điểm `t = 0s` là lúc dấu hiệu đơ **bắt đầu** (không phải lúc xác nhận). Với thrashing RAM, treo I/O hoặc treo GUI thông thường, máy hành động sau đúng `action_after_seconds` (**300 giây** — khớp thói quen tự chờ ~5 phút rồi giữ nút nguồn). Riêng khi lý do đơ có **`gpu`** (`GPU treo, phiên người dùng kẹt`), thời hạn rút ngắn xuống `gpu_action_after_seconds` (**120 giây**), và báo cáo đóng băng luôn được ghi ở mốc `thời hạn − 20 giây` (`100s` thay vì `280s`).
 
 ```text
 t = 0s        : Tín hiệu vượt ngưỡng (bắt đầu thu mẫu 1 giây/lần vào RAM)
@@ -55,32 +61,58 @@ t = 0s        : Tín hiệu vượt ngưỡng (bắt đầu thu mẫu 1 giây/l�
  ├─► t = 60s   : [Chỉ khi đơ do Thrashing RAM & oom_kill_after_seconds > 0]
  │               Kích SysRq 'f' (lần 1) ──► Kernel OOM Killer diệt tiến trình ngốn RAM nhất.
  │
- ├─► t = 120s  : [Nếu vẫn còn Thrashing RAM chưa hồi phục]
- │               Kích SysRq 'f' (lần 2 - tối đa 1 lần lặp lại).
+ ├─► t = 100s  : [Nhánh GPU: gpu_action_after_seconds - 20s]
+ │               Ghi báo cáo đóng băng xuống /var/lib/pc-health-watch/freeze-YYYYmmdd-HHMMSS.json
  │
- ├─► t = 280s  : Khởi chạy luồng riêng (có timeout) ghi báo cáo đóng băng xuống đĩa:
+ ├─► t = 120s  : • [Nhánh GPU: chạm gpu_action_after_seconds]
+ │                 mode = "log": Ghi "[log] lẽ ra đã reboot" (hoặc "tắt máy").
+ │                 mode = "act": SysRq 's' (5s) → SysRq 'u' (2s) → SysRq 'b'/'o'.
+ │               • [Nhánh Thrashing RAM, không kèm GPU]:
+ │                 Kích SysRq 'f' (lần 2 - tối đa 1 lần lặp lại).
+ │
+ ├─► t = 280s  : [Nhánh thường: action_after_seconds - 20s]
+ │               Khởi chạy luồng riêng (có timeout) ghi báo cáo đóng băng xuống đĩa:
  │               /var/lib/pc-health-watch/freeze-YYYYmmdd-HHMMSS.json
  │               (Nếu SSD treo cứng khiến luồng ghi bị kẹt, luồng chính vẫn đi tiếp).
  │
- └─► t = 300s  : Chạm ngưỡng action_after_seconds:
-                 • Nếu mode = "log" (mặc định): Chỉ ghi log "lẽ ra đã tắt máy", không can thiệp.
+ └─► t = 300s  : [Nhánh thường: chạm action_after_seconds]
+                 • Nếu mode = "log" (mặc định): Chỉ ghi log "lẽ ra đã tắt máy" / "reboot", không can thiệp.
                  • Nếu mode = "act":
                      1. Ghi SysRq 's' (Sync dữ liệu xuống đĩa)  ──► chờ 5 giây
                      2. Ghi SysRq 'u' (Remount read-only)       ──► chờ 2 giây
                      3. Ghi SysRq 'o' (poweroff - mặc định) hoặc 'b' (reboot) theo cấu hình "action"
 ```
 
-> **Cơ chế tự hủy khi hồi phục (`recover_seconds`):** Ở bất kỳ thời điểm nào trước `300s` (ví dụ sau khi `SysRq f` diệt xong trình duyệt ngốn RAM ở giây 60), nếu **mọi dấu hiệu đơ biến mất liên tục trong 15 giây** (`recover_seconds`), watchdog sẽ hủy chu trình leo thang, xóa trạng thái cảnh báo và ghi log `"đã hồi phục"`.
+**Ví dụ dòng thời gian thực tế của nhánh GPU treo (`gpu_action_after_seconds = 120s`):**
 
-| Mốc thời gian | Hành động | Điều kiện & Ghi chú |
+```text
+0s (sự kiện)  : Kernel ghi "i915 ...: [drm] GPU HANG" vào /dev/kmsg;
+                daemon người dùng kẹt trạng thái D, ngừng cập nhật nhịp tim.
+ │
+ ├─► ~30s     : Nhịp tim cũ > 30s (tiến trình vẫn sống) + có lỗi GPU trong 180s
+ │              ──► Tín hiệu `gpu` BẮT ĐẦU (mốc t = 0s của đợt đơ).
+ │
+ ├─► ~60s     : Liên tục đủ detect_seconds (30s) ──► t = 30s: XÁC NHẬN NGHI ĐƠ
+ │              Ghi /dev/kmsg: "pc-health-watch: nghi máy đơ (GPU treo — phiên người dùng kẹt chờ driver đồ họa)".
+ │
+ ├─► ~130s    : t = 100s (thời hạn − 20s) ──► Ghi báo cáo đóng băng xuống đĩa.
+ │
+ └─► ~150s    : t = 120s (gpu_action_after_seconds tính từ lúc tín hiệu bắt đầu)
+                ──► mode="act": SysRq 's' (5s) → 'u' (2s) → 'b' (reboot) / 'o' (poweroff).
+```
+
+> **Cơ chế tự hủy khi hồi phục (`recover_seconds`):** Ở bất kỳ thời điểm nào trước thời hạn hành động (`300s`, hoặc `120s` với nhánh `gpu`), nếu **mọi dấu hiệu đơ biến mất liên tục trong 15 giây** (`recover_seconds` — ví dụ sau khi `SysRq f` diệt xong trình duyệt ngốn RAM ở giây 60, hoặc nhịp tim daemon người dùng tươi trở lại liên tục 15 giây), watchdog sẽ hủy chu trình leo thang, xóa trạng thái cảnh báo và ghi log `"đã hồi phục"`.
+
+| Mốc thời gian (`t`) | Hành động | Điều kiện & Ghi chú |
 | :--- | :--- | :--- |
-| **`0s`** | Dấu hiệu bắt đầu | Bắt đầu lưu mẫu 1s/lần vào RAM. |
+| **`0s`** | Dấu hiệu bắt đầu | Bắt đầu lưu mẫu 1s/lần vào RAM. Với nhánh `gpu`, `t=0s` tính từ lúc nhịp tim cũ > 30s (hoặc GUI timeout) kèm lỗi GPU trong `180s`. |
 | **`30s`** | Xác nhận nghi đơ | Tín hiệu liên tục đủ `detect_seconds`; ghi `/dev/kmsg`: `"pc-health-watch: nghi máy đơ (lý do)"`. |
 | **`60s`** | Giải cứu OOM lần 1 (`SysRq f`) | Chỉ chạy khi lý do là **thrashing RAM** và `oom_kill_after_seconds > 0`. |
-| **`120s`** | Giải cứu OOM lần 2 (`SysRq f`) | Lặp lại tối đa 1 lần nữa nếu thrashing RAM vẫn tiếp diễn. |
-| **`280s`** | Ghi báo cáo đóng băng | Ghi `/var/lib/pc-health-watch/freeze-YYYYmmdd-HHMMSS.json` trên luồng riêng có timeout. |
-| **`300s`** | Kết thúc / Tắt máy an toàn | `mode="log"`: ghi `"lẽ ra đã tắt máy"`. `mode="act"`: `SysRq s` → chờ 5s → `SysRq u` → chờ 2s → `SysRq o`/`b`. |
-| **Bất kỳ lúc nào** | **Hồi phục (`15s` sạch)** | Hết mọi dấu hiệu đơ liên tục `recover_seconds` (15s) → hủy leo thang, ghi `"đã hồi phục"`. |
+| **`100s`** | Ghi báo cáo đóng băng *(nhánh GPU)* | Mốc `gpu_action_after_seconds - 20s` khi lý do có `gpu`. |
+| **`120s`** | Hành động *(nhánh GPU)* / OOM lần 2 *(nhánh RAM)* | Nếu lý do có `gpu`: thực thi `mode="log"` hoặc `SysRq s → u → b/o`. Nếu chỉ thrashing RAM: lặp `SysRq f` tối đa 1 lần nữa. |
+| **`280s`** | Ghi báo cáo đóng băng *(nhánh thường)* | Ghi `/var/lib/pc-health-watch/freeze-YYYYmmdd-HHMMSS.json` trên luồng riêng có timeout (`action_after_seconds - 20s`). |
+| **`300s`** | Kết thúc / Tắt máy an toàn *(nhánh thường)* | `mode="log"`: ghi `"lẽ ra đã tắt máy"` / `"reboot"`. `mode="act"`: `SysRq s` → chờ 5s → `SysRq u` → chờ 2s → `SysRq o`/`b`. |
+| **Bất kỳ lúc nào** | **Hồi phục (`15s` sạch)** | Hết mọi dấu hiệu đơ (hoặc nhịp tim tươi lại) liên tục `recover_seconds` (15s) → hủy leo thang, ghi `"đã hồi phục"`. |
 
 ---
 
@@ -88,18 +120,24 @@ t = 0s        : Tín hiệu vượt ngưỡng (bắt đầu thu mẫu 1 giây/l�
 
 Vì `pc-health-watch-watchdog` là một tiến trình userspace, nó chỉ chạy được khi kernel Linux vẫn còn lập lịch (schedule) cho các luồng CPU. Nếu xảy ra **kernel treo cứng toàn bộ** (hard lockup trên mọi core CPU, kernel panic tức thì do lỗi phần cứng RAM/CPU/PCIe, hoặc deadlock trong interrupt handler), không một phần mềm userspace nào còn chạy được.
 
-Để bọc lót cho trường hợp này trên **Ubuntu 20.04**, bạn nên bật thêm 3 lớp bảo vệ ở tầng phần cứng và kernel dưới đây.
+Để bọc lót cho trường hợp này trên **Linux (Ubuntu, Arch…)**, bạn nên bật thêm 3 lớp bảo vệ ở tầng phần cứng và kernel dưới đây.
 
 ### 3.1. Hardware Watchdog thông qua `systemd`
+
+Lưu ý bảo mật trên máy nhiều người dùng: bất kỳ tiến trình nào của một người dùng đã đăng nhập
+đều có thể giả mạo nhịp tim của chính người dùng đó. Vì vậy ở chế độ `act`, tín hiệu GUI chỉ được
+dùng khi có thêm PSI bộ nhớ/I/O vượt nửa ngưỡng tương ứng hoặc có sự kiện GPU từ kernel trong cửa sổ
+theo dõi. Mặc định `gui_trigger_requires_corroboration` là `true`; không nên tắt khóa này trên máy
+nhiều người dùng.
 Mainboard PC/laptop thường có sẵn bộ đếm thời gian phần cứng (Hardware Watchdog Timer — ví dụ chip Intel TCO `iTCO_wdt` hoặc AMD `sp5100_tco`). Khi được kích hoạt, `systemd` (PID 1) sẽ định kỳ "đá" (ping) bộ đếm này. Nếu kernel treo cứng toàn bộ khiến `systemd` không ping kịp, mạch phần cứng trên mainboard sẽ tự động reset máy.
 
-- **Kiểm tra thiết bị phần cứng trên Ubuntu 20.04:**
+- **Kiểm tra thiết bị phần cứng:**
   ```bash
   ls -l /dev/watchdog*
   sudo wdctl
   lsmod | grep -E 'iTCO_wdt|sp5100_tco'
   ```
-- **Cấu hình (`systemd` 245 trên Ubuntu 20.04 hỗ trợ sẵn):**
+- **Cấu hình (các bản `systemd` hiện đại trên Ubuntu/Arch đều hỗ trợ sẵn):**
   Sửa file `/etc/systemd/system.conf`, bỏ dấu `#` và đặt:
   ```ini
   RuntimeWatchdogSec=60s
@@ -113,9 +151,9 @@ Mainboard PC/laptop thường có sẵn bộ đếm thời gian phần cứng (H
 - **Nhược điểm & Lưu ý:** Thời gian tối đa (`max_timeout`) phụ thuộc giới hạn phần cứng của từng chip (kiểm tra bằng `sudo wdctl`; nhiều dòng `iTCO_wdt` giới hạn tối đa khoảng 30–120 giây). Ngoài ra, reset bằng hardware watchdog là cắt ngang ở mức mạch điện nên không có bước `sync`/`unmount` và không ghi được file báo cáo JSON.
 
 ### 3.2. Tự động Reboot khi Kernel Panic / Lockup (`sysctl`)
-Kernel Linux có các bộ phát hiện lỗi nội bộ cho *soft lockup* (CPU kẹt trong kernel mode > 20s), *hard lockup* (CPU không phản hồi ngắt NMI) và *hung task* (tiến trình kẹt ở trạng thái `D` quá 120s). Mặc định Ubuntu chỉ in stack trace ra log chứ không khởi động lại.
+Kernel Linux có các bộ phát hiện lỗi nội bộ cho *soft lockup* (CPU kẹt trong kernel mode > 20s), *hard lockup* (CPU không phản hồi ngắt NMI) và *hung task* (tiến trình kẹt ở trạng thái `D` quá 120s). Mặc định đa số bản phân phối Linux (Ubuntu, Arch…) chỉ in stack trace ra log chứ không khởi động lại.
 
-- **Cấu hình trên Ubuntu 20.04:** Tạo file `/etc/sysctl.d/99-panic.conf`:
+- **Cấu hình:** Tạo file `/etc/sysctl.d/99-panic.conf`:
   ```ini
   # Tự động reboot sau 10 giây khi xảy ra Kernel Panic
   kernel.panic = 10
@@ -135,14 +173,14 @@ Kernel Linux có các bộ phát hiện lỗi nội bộ cho *soft lockup* (CPU 
 Khi máy sập vì Kernel Panic hoặc Hardware Watchdog reset, `systemd-journald` không kịp ghi những dòng log cuối cùng xuống SSD.
 
 - **Dùng `pstore` (Persistent Storage trên bộ nhớ NVRAM của UEFI):**
-  Ubuntu 20.04 đi kèm `systemd` 245 đã có sẵn dịch vụ `systemd-pstore.service` (hỗ trợ từ `systemd` 243). Khi kernel panic, các dòng `dmesg` cuối cùng được ghi vào vùng nhớ EFI NVRAM; ở lần khởi động kế tiếp, `systemd-pstore.service` tự động chép chúng ra đĩa tại `/var/lib/systemd/pstore/`.
+  Các bản phân phối Linux dùng `systemd` từ bản 243 trở lên (Ubuntu, Arch…) đều có sẵn dịch vụ `systemd-pstore.service`. Khi kernel panic, các dòng `dmesg` cuối cùng được ghi vào vùng nhớ EFI NVRAM; ở lần khởi động kế tiếp, `systemd-pstore.service` tự động chép chúng ra đĩa tại `/var/lib/systemd/pstore/`.
   ```bash
   # Kiểm tra backend pstore đang hoạt động (thường là efi)
   cat /sys/module/pstore/parameters/backend
   sudo systemctl status systemd-pstore.service
   ls -la /var/lib/systemd/pstore/
   ```
-  Để kernel tự động dump log vào `pstore` ngay cả khi panic, thêm tham số `printk.always_kmsg_dump=1` vào `GRUB_CMDLINE_LINUX_DEFAULT` trong `/etc/default/grub` rồi chạy `sudo update-grub`.
+  Để kernel tự động dump log vào `pstore` ngay cả khi panic, thêm tham số `printk.always_kmsg_dump=1` vào cấu hình bootloader (ví dụ `GRUB_CMDLINE_LINUX_DEFAULT` trong `/etc/default/grub` rồi chạy `sudo update-grub` trên Ubuntu hoặc `sudo grub-mkconfig -o /boot/grub/grub.cfg` trên Arch).
   - *Ưu điểm:* Không cần máy thứ hai, giữ được stack trace của chính khoảnh khắc kernel chết.
   - *Nhược điểm:* Dung lượng NVRAM UEFI rất nhỏ (chỉ lưu được vài chục KB cuối cùng) và một số BIOS giá rẻ không bật sẵn vùng EFI pstore.
 - **Dùng `netconsole` (nhắc ngắn):** Nếu có máy tính thứ hai trong mạng LAN, bạn có thể nạp module kernel `netconsole` để bắn trực tiếp mọi gói tin `/dev/kmsg` qua giao thức UDP tới máy kia theo thời gian thực. Ngay cả khi SSD và màn hình chết tức khắc, máy nhận vẫn lưu được trọn vẹn dòng log cuối cùng.
@@ -182,14 +220,17 @@ File này thuộc sở hữu của `root`. Sau khi chỉnh sửa, chạy `sudo s
   "oom_kill_after_seconds": 60,
   "memory_full_stall_percent": 50,
   "io_full_stall_percent": 80,
-  "gui_hang_seconds": 45
+  "gui_hang_seconds": 45,
+  "gpu_hang_window_seconds": 180,
+  "gpu_action_after_seconds": 120,
+  "gui_trigger_requires_corroboration": true
 }
 ```
 
 | Khóa cấu hình | Mặc định | Ý nghĩa |
 | :--- | :---: | :--- |
 | `mode` | `"log"` | `"log"`: chỉ ghi nhận và tạo báo cáo, không tắt máy; `"act"`: thực thi OOM-kill và tắt/khởi động lại máy thật; `"off"`: vô hiệu hóa watchdog. |
-| `action` | `"poweroff"` | Lệnh cuối cùng ở giây 300 khi `mode="act"`: `"poweroff"` (`SysRq o`) hoặc `"reboot"` (`SysRq b`). |
+| `action` | `"poweroff"` | Lệnh cuối cùng khi chạm thời hạn hành động với `mode="act"`: `"poweroff"` (`SysRq o`) hoặc `"reboot"` (`SysRq b`). |
 | `action_after_seconds` | `300` | Thời gian (giây) từ lúc dấu hiệu đơ bắt đầu đến lúc thực thi `action` (mặc định 5 phút; tối thiểu 60). |
 | `detect_seconds` | `30` | Thời gian (giây) tín hiệu phải vượt ngưỡng liên tục để xác nhận máy đơ (tối thiểu 10). |
 | `recover_seconds` | `15` | Thời gian (giây) hết mọi tín hiệu đơ liên tục để hủy leo thang và đánh dấu `"đã hồi phục"`. |
@@ -197,16 +238,21 @@ File này thuộc sở hữu của `root`. Sau khi chỉnh sửa, chạy `sudo s
 | `memory_full_stall_percent` | `50` | Ngưỡng `%` thời gian PSI memory `full` stall trên cửa sổ 10s để tính là thrashing RAM. |
 | `io_full_stall_percent` | `80` | Ngưỡng `%` thời gian PSI I/O `full` stall trên cửa sổ 10s để tính là treo I/O. |
 | `gui_hang_seconds` | `45` | Thời gian (giây) lệnh thăm dò giao diện đồ họa bị timeout liên tục để tính là treo GUI. |
+| `gpu_hang_window_seconds` | `180` | Cửa sổ thời gian (giây) kể từ sự kiện lỗi GPU mức `critical` trong `/dev/kmsg` để kết hợp với nhịp tim cũ/GUI timeout thành tín hiệu `gpu`. |
+| `gpu_action_after_seconds` | `120` | Thời hạn hành động (giây, tối thiểu 60) tính từ lúc tín hiệu bắt đầu khi lý do đơ có `gpu`, thay cho `action_after_seconds` (báo cáo ghi ở mốc `gpu_action_after_seconds - 20` giây). |
+| `gui_trigger_requires_corroboration` | `true` | Không cho tín hiệu GUI đơn độc kích hoạt hành động; cần PSI memory/I/O vượt nửa ngưỡng hoặc sự kiện GPU trong cửa sổ. |
+
+> **Khuyến nghị cho máy hay bị GPU treo:** Sau khi thử nghiệm ổn định ở `"mode": "log"`, hãy đặt `"mode": "act"` và `"action": "reboot"` trong `/etc/pc-health-watch/watchdog.json` để watchdog tự `sync` → `remount read-only` → `reboot` qua Magic SysRq thay vì để máy kẹt cứng không reboot được.
 
 ### 4.3. Quy trình chuyển từ `"log"` sang `"act"` và đọc báo cáo
-1. **Giai đoạn chạy thử (`"mode": "log"`):** Khi mới cài đặt, hãy giữ nguyên chế độ mặc định `"log"` trong vài ngày làm việc bình thường. Ở chế độ này, nếu phát hiện đơ, watchdog vẫn ghi dòng cảnh báo vào `/dev/kmsg`, thu mẫu 1 giây/lần, xuất báo cáo ở giây 280 và ở giây 300 chỉ ghi vào log `"lẽ ra đã tắt máy"` chứ không đụng vào máy của bạn.
+1. **Giai đoạn chạy thử (`"mode": "log"`):** Khi mới cài đặt, hãy giữ nguyên chế độ mặc định `"log"` trong vài ngày làm việc bình thường. Ở chế độ này, nếu phát hiện đơ, watchdog vẫn ghi dòng cảnh báo vào `/dev/kmsg`, thu mẫu 1 giây/lần, xuất báo cáo trước thời hạn 20 giây (ở giây 280 hoặc giây 100 với nhánh `gpu`) và khi chạm thời hạn chỉ ghi vào log `"lẽ ra đã tắt máy"` / `"lẽ ra đã reboot"` chứ không đụng vào máy của bạn.
 2. **Kiểm tra xem có báo nhầm không:** Theo dõi `journalctl -u pc-health-watch-watchdog`. Nếu trong vài ngày sử dụng nặng (biên dịch code, chép file, chơi game) không có lần nào báo nhầm, hoặc các ngưỡng đã được tinh chỉnh phù hợp, hãy đổi `"mode"` thành `"act"` trong `/etc/pc-health-watch/watchdog.json` rồi khởi động lại dịch vụ.
 3. **Đọc báo cáo sau khi máy đơ:**
    - Ngay sau khi máy được bật lại, chạy lệnh:
      ```bash
      healthwatch report
      ```
-   - Lệnh này sẽ tự động tìm và hiển thị báo cáo đóng băng của lần boot trước từ `/var/lib/pc-health-watch/freeze-YYYYmmdd-HHMMSS.json` (bao gồm lý do kích hoạt, diễn biến PSI memory/IO theo từng giây, top tiến trình ngốn tài nguyên và các lỗi kernel bắt được từ `/dev/kmsg`).
+   - Lệnh này sẽ tự động tìm và hiển thị báo cáo đóng băng của lần boot trước từ `/var/lib/pc-health-watch/freeze-YYYYmmdd-HHMMSS.json` (bao gồm lý do kích hoạt, diễn biến PSI memory/IO theo từng giây, top tiến trình ngốn tài nguyên và các lỗi kernel bắt được từ `/dev/kmsg`). `healthwatch report` cũng nhận diện đúng hãng GPU (Intel/AMD/NVIDIA) và khi máy mất log ngay sau sự kiện `GPU HANG` sẽ đưa kết luận **`"Máy đơ do GPU treo"`** lên đầu báo cáo.
 
 ---
 
@@ -218,7 +264,7 @@ File này thuộc sở hữu của `root`. Sau khi chỉnh sửa, chạy `sudo s
 > 3. Mở sẵn một cửa sổ terminal chạy `journalctl -u pc-health-watch-watchdog -f` hoặc `sudo dmesg -w` để quan sát trực tiếp phản ứng của watchdog.
 
 ### 5.1. Thử nghiệm phát hiện Thrashing RAM với `stress-ng`
-Gói `stress-ng` có sẵn trên kho phần mềm chuẩn của Ubuntu 20.04 (`sudo apt install stress-ng`). Lệnh dưới đây tạo 2 worker cấp phát và chạm liên tục vào `110%` dung lượng RAM vật lý trong 120 giây để ép hệ thống rơi vào trạng thái swap thrashing:
+Gói `stress-ng` có sẵn trên kho phần mềm chuẩn của Linux (`sudo apt install stress-ng` trên Ubuntu hoặc `sudo pacman -S stress-ng` trên Arch). Lệnh dưới đây tạo 2 worker cấp phát và chạm liên tục vào `110%` dung lượng RAM vật lý trong 120 giây để ép hệ thống rơi vào trạng thái swap thrashing:
 
 ```bash
 # Đảm bảo đang ở mode="log" và đã lưu mọi tài liệu đang mở!
@@ -250,9 +296,33 @@ kill -CONT $(pgrep -x gnome-shell)
 
 Sau khi chạy `kill -CONT`, chờ 15 giây (`recover_seconds`), watchdog sẽ ghi nhận giao diện phản hồi trở lại và báo `"đã hồi phục"`, sau đó nhấn `Ctrl+Alt+F2` (hoặc `F1`/`F7`) để quay về màn hình đồ họa.
 
+### 5.3. Thử nghiệm phát hiện GPU treo (tín hiệu `gpu`)
+Để kiểm tra nhánh `gpu` một cách an toàn mà không làm treo GPU thật, hãy chắc chắn `/etc/pc-health-watch/watchdog.json` đang ở `"mode": "log"`, mở sẵn một phiên theo dõi log (`journalctl -u pc-health-watch-watchdog -f`), rồi thực hiện từ **TTY văn bản** hoặc qua **SSH**:
+
+```bash
+# 1. Ghi một sự kiện GPU HANG giả vào ring buffer /dev/kmsg
+echo '<3>i915 0000:00:02.0: [drm] GPU HANG: ecode 0:0:0, in test [1]' | sudo tee /dev/kmsg
+
+# 2. Tạm dừng daemon người dùng để mô phỏng nhịp tim ngừng cập nhật trong khi tiến trình vẫn sống
+systemctl --user kill -s STOP pc-health-watch
+
+# 3. Theo dõi log của watchdog (~70 giây để thấy xác nhận, hoặc giữ thêm tới mốc gpu_action_after_seconds):
+journalctl -u pc-health-watch-watchdog -f
+#    Kỳ vọng thấy: "nghi máy đơ (GPU treo — phiên người dùng kẹt chờ driver đồ họa)"
+#    và khi chạm thời hạn hành động: "[log] lẽ ra đã reboot" (hoặc "tắt máy" tùy cấu hình action)
+
+# 4. Đánh thức lại daemon người dùng để nhịp tim tươi trở lại
+systemctl --user kill -s CONT pc-health-watch
+```
+
+Sau khi chạy `kill -s CONT`, chờ 15 giây (`recover_seconds`), watchdog sẽ ghi nhận nhịp tim tươi trở lại và báo `"đã hồi phục"`.
+
 ---
 
 ## 6. Câu hỏi thường gặp (FAQ)
+
+### Hỏi: GPU treo một lần rồi tự reset thì có bị reboot không?
+**Đáp:** Không. Tín hiệu `gpu` bắt buộc **đồng thời cả hai điều kiện**: có sự kiện lỗi GPU mức `critical` trong `/dev/kmsg` (trong cửa sổ `gpu_hang_window_seconds`, mặc định 180 giây) **VÀ** nhịp tim của daemon người dùng cũ hơn 30 giây (trong khi tiến trình vẫn sống) hoặc lệnh thăm dò giao diện bị timeout. Nếu driver (`i915`, `amdgpu`, NVIDIA…) tự reset GPU thành công, daemon người dùng vẫn ghi nhịp tim đều đặn nên tín hiệu `gpu` không kích hoạt (hoặc nếu vừa kịp chớm kích hoạt rồi nhịp tim tươi trở lại liên tục 15 giây thì watchdog cũng tự hủy). Ngược lại, nếu chỉ có nhịp tim cũ mà không kèm lỗi GPU trong `/dev/kmsg`, watchdog cũng không kích hoạt tín hiệu này để giữ nguyên quy tắc an toàn cũ.
 
 ### Hỏi: Đang chép file dung lượng lớn hoặc compile dự án nặng thì có bị báo nhầm là đơ không?
 **Đáp:** Rất hiếm khi bị báo nhầm. Watchdog sử dụng chỉ số PSI **`full` stall** chứ không dùng `% CPU` hay `% I/O utilization`.

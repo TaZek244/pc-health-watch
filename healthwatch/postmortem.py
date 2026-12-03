@@ -1,16 +1,18 @@
 """Phân tích hộp đen sau khi máy Linux bị treo hoặc reset."""
 
 import datetime
+import os
 import re
 from typing import Dict, List, Optional
 
 from healthwatch import util
 from healthwatch.recorder import iter_records
+from healthwatch.rules import disk_is_full, is_small_partition
 
 _BOOT_PREFIX_RE = re.compile(
     r"^\s*([+-]?\d+)\s+([0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\s+(.+?)\s*$"
 )
-_STAMP_RE = re.compile(r"[A-Za-z]{3} \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?: [A-Za-z0-9+:-]+)?")
+_STAMP_RE = re.compile(r"(?:[A-Za-z]{3}\s+)?\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\s+[A-Za-z0-9+:-]+)?")
 _CLEAN_MARKERS = (
     "Reached target Power-Off",
     "Reached target Reboot",
@@ -30,7 +32,11 @@ def _normal_boot_id(value):
 
 def list_boots(runner=util.run) -> List[Dict]:
     """Đọc danh sách boot từ journalctl, bỏ qua header và dòng lạ."""
-    code, output = runner(["journalctl", "--list-boots", "--no-pager"])
+    command = ["journalctl", "--list-boots", "--no-pager"]
+    try:
+        code, output = runner(command, env=dict(os.environ, LC_ALL="C"))
+    except TypeError:
+        code, output = runner(command)
     if code != 0:
         return []
     result = []
@@ -88,7 +94,9 @@ def load_blackbox(directory, boot_id) -> List[Dict]:
         try:
             timestamp = float(item.get("ts", 0) or 0)
         except (TypeError, ValueError):
-            timestamp = 0
+            timestamp = float("inf")
+        if timestamp < 10**9:
+            timestamp = float("inf")
         return timestamp, str(item.get("type", ""))
 
     records.sort(key=sort_key)
@@ -131,6 +139,8 @@ def _disk_peak(items, minimum=False):
     values = []
     for sample in items:
         for disk in sample.get("disks") or []:
+            if minimum and is_small_partition(disk):
+                continue
             value = _number(disk.get("free_gb")) if minimum else _number(disk.get("used_percent"))
             if value is not None:
                 values.append(value)
@@ -140,13 +150,46 @@ def _disk_peak(items, minimum=False):
 
 
 def _thermal_peak(items):
+    values = [value for sample in items for value in _thermal_values(sample)]
+    return max(values) if values else None
+
+
+def _thermal_values(sample):
     values = []
-    for sample in items:
-        for thermal in sample.get("thermal") or []:
-            value = _number(thermal.get("temp_c"))
+    thermal = sample.get("thermal")
+    if isinstance(thermal, dict):
+        thermal = [thermal]
+    for item in thermal or []:
+        if isinstance(item, dict):
+            for key in ("temp_c", "max_temp_c", "max_c", "temperature"):
+                value = _number(item.get(key))
+                if value is not None:
+                    values.append(value)
+                    break
+        else:
+            value = _number(item)
             if value is not None:
                 values.append(value)
-    return max(values) if values else None
+    for key in ("thermal_max_c", "max_temp_c"):
+        value = _number(sample.get(key))
+        if value is not None:
+            values.append(value)
+    return values
+
+
+def _thermal_critical_values(sample):
+    values = []
+    thermal = sample.get("thermal")
+    if isinstance(thermal, dict):
+        thermal = [thermal]
+    for item in thermal or []:
+        if not isinstance(item, dict):
+            continue
+        temp = _number(item.get("temp_c"))
+        crit = _number(item.get("crit_c"))
+        if temp is not None:
+            values.append((temp, crit if crit is not None and 40 < crit < 130 else 90.0))
+    return values
 
 
 def _io_peak(items):
@@ -164,6 +207,52 @@ def _fmt_time(timestamp):
         return datetime.datetime.fromtimestamp(float(timestamp)).strftime("%H:%M:%S")
     except (TypeError, ValueError, OverflowError, OSError):
         return "?"
+
+
+def _event_timestamp(event):
+    line = event.get("line") if isinstance(event, dict) else None
+    if not isinstance(line, str):
+        return None
+    match = re.match(r"^\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))", line)
+    if not match:
+        return None
+    value = match.group(1)
+    if value.endswith("Z"):
+        value = value[:-1] + "+0000"
+    # strptime %z nhận cả +0700 lẫn +07:00 từ Python 3.7; fromisoformat của 3.8 (Ubuntu 20.04) không nhận +0700
+    fmt = "%Y-%m-%dT%H:%M:%S.%f%z" if "." in value else "%Y-%m-%dT%H:%M:%S%z"
+    try:
+        return datetime.datetime.strptime(value, fmt).timestamp()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _gpu_brands(events):
+    brands = set()
+    for event in events:
+        if str(event.get("category", "")).lower() != "gpu":
+            continue
+        text = "%s %s" % (event.get("summary") or "", event.get("line") or "")
+        if re.search(r"\bi915\b|\bIntel\b", text, re.IGNORECASE):
+            brands.add("Intel")
+        if re.search(r"\bamdgpu\b|\bAMD\b", text, re.IGNORECASE):
+            brands.add("AMD")
+        if re.search(r"\bNVRM\b|\bnvidia\b|\bnouveau\b|\bNVIDIA\b", text, re.IGNORECASE):
+            brands.add("NVIDIA")
+    return brands
+
+
+def _gpu_processes(events):
+    processes = []
+    for event in events:
+        if str(event.get("category", "")).lower() != "gpu":
+            continue
+        line = event.get("line") or ""
+        for match in re.finditer(r"\bin\s+([^\s\[]+)\s+\[\d+\]", line):
+            name = match.group(1)
+            if name not in processes:
+                processes.append(name)
+    return processes
 
 
 def analyze(samples_and_records, kernel_events, clean) -> Dict:
@@ -213,20 +302,69 @@ def analyze(samples_and_records, kernel_events, clean) -> Dict:
                 process.get("rss_mb", "?"),
             )
         findings.append({"severity": "critical", "text": text})
-    io_bad = peaks["pressure.io.full_avg10"] is not None and peaks["pressure.io.full_avg10"] >= 20
-    io_bad = io_bad or (peaks["cpu.iowait_percent"] is not None and peaks["cpu.iowait_percent"] >= 30)
-    io_bad = io_bad or (peaks["io.util_percent"] is not None and peaks["io.util_percent"] >= 95)
+    by_category = {}
+    for event in kernel_events or []:
+        by_category.setdefault(str(event.get("category", "")).lower(), []).append(event)
+
+    gpu_events = by_category.get("gpu", [])
+    event_times = [timestamp for event in kernel_events or [] if (timestamp := _event_timestamp(event)) is not None]
+    boot_end_ts = max([last_ts] if last_ts is not None else [], default=None)
+    if event_times:
+        boot_end_ts = max(boot_end_ts, max(event_times)) if boot_end_ts is not None else max(event_times)
+    critical_gpu_events = [event for event in gpu_events if str(event.get("severity", "")).lower() == "critical"]
+    last_gpu_event = max(
+        critical_gpu_events,
+        key=lambda event: _event_timestamp(event) if _event_timestamp(event) is not None else float("-inf"),
+        default=None,
+    )
+    last_gpu_ts = _event_timestamp(last_gpu_event) if last_gpu_event else None
+    gpu_hang_inferred = (
+        clean is False and boot_end_ts is not None and last_gpu_ts is not None and 0 <= boot_end_ts - last_gpu_ts <= 120
+    )
+
+    if gpu_hang_inferred:
+        summary = last_gpu_event.get("summary") or "GPU bị treo"
+        findings.insert(
+            0,
+            {
+                "severity": "critical",
+                "text": (
+                    "Máy đơ do GPU treo: kernel báo %s lúc %s, ngay trước khi mất log — reboot thường bị kẹt "
+                    "vì tiến trình chờ GPU (trạng thái D). Lần sau dùng Alt+SysRq+REISUB hoặc bật freeze watchdog "
+                    "mode=act."
+                )
+                % (summary, _fmt_time(last_gpu_ts)),
+            },
+        )
+
+    if gpu_hang_inferred:
+        io_bad = (peaks["io.util_percent"] is not None and peaks["io.util_percent"] >= 50) or (
+            peaks["cpu.iowait_percent"] is not None and peaks["cpu.iowait_percent"] >= 30
+        )
+    else:
+        io_bad = peaks["pressure.io.full_avg10"] is not None and peaks["pressure.io.full_avg10"] >= 20
+        io_bad = io_bad or (peaks["cpu.iowait_percent"] is not None and peaks["cpu.iowait_percent"] >= 30)
+        io_bad = io_bad or (peaks["io.util_percent"] is not None and peaks["io.util_percent"] >= 95)
     if io_bad:
         findings.append({"severity": "warning", "text": "Nghi SSD/ổ đĩa chậm, treo I/O hoặc hàng đợi I/O quá dài."})
-    if peaks["thermal.max_c"] is not None and peaks["thermal.max_c"] >= 90:
+    hot_samples = [sample for sample in recent if any(temp >= crit for temp, crit in _thermal_critical_values(sample))]
+    thermal_event = bool(by_category.get("thermal"))
+    sustained = len(hot_samples) >= 3
+    if len(hot_samples) >= 2:
+        timestamps = [_number(sample.get("ts")) for sample in hot_samples]
+        sustained = sustained or (None not in timestamps and max(timestamps) - min(timestamps) >= 30)
+    if thermal_event:
+        pass  # kernel_rules bên dưới ghi nhận sự kiện với severity của kernel
+    elif sustained:
         findings.append({"severity": "critical", "text": "Quá nhiệt: nhiệt độ cao nhất đạt từ 90°C."})
-    # phân vùng nhỏ (/boot) luôn ít GB trống: chỉ coi là đầy khi đã dùng >= 90% và còn < 1 GB, hoặc >= 98%
+    elif hot_samples:
+        findings.append({"severity": "info", "text": "Nhiệt độ có lúc chạm 90°C (đỉnh ngắn, không kéo dài)."})
+    # Phân vùng nhỏ (/boot, /efi hoặc dưới 2 GB) chỉ coi là đầy từ 98% giống luật runtime.
     disk_full = False
     readonly_mounts = set()
     for sample in recent:
         for disk in sample.get("disks") or []:
-            used, free = _number(disk.get("used_percent")), _number(disk.get("free_gb"))
-            if used is not None and (used >= 98 or (used >= 90 and free is not None and free < 1)):
+            if disk_is_full(disk):
                 disk_full = True
             if disk.get("readonly") is True and disk.get("mount") in ("/", "/home"):
                 readonly_mounts.add(disk.get("mount"))
@@ -240,9 +378,6 @@ def analyze(samples_and_records, kernel_events, clean) -> Dict:
         )
     if disk_full:
         findings.append({"severity": "warning", "text": "Đĩa gần đầy, có thể làm hệ thống hoạt động bất thường."})
-    by_category = {}
-    for event in kernel_events or []:
-        by_category.setdefault(str(event.get("category", "")).lower(), []).append(event)
 
     def examples(*names):
         found = []
@@ -260,7 +395,7 @@ def analyze(samples_and_records, kernel_events, clean) -> Dict:
             "Kernel báo lỗi ổ đĩa / filesystem — nghi SSD, cáp/khe cắm hoặc firmware.",
         ),
         (("hang",), "critical", "Kernel báo hung task / soft lockup — hệ thống bị treo ở mức kernel."),
-        (("gpu",), "critical", "Driver GPU lỗi (thường gặp với NVIDIA/AMD trên Ubuntu 20.04)."),
+        (("gpu",), "critical", None),
         (("memory",), "critical", "Kernel phải chạy OOM killer — đã hết RAM."),
         (("thermal",), "critical", "Kernel ghi nhận quá nhiệt / CPU bị hạ xung."),
         (("power",), "warning", "Kernel ghi nhận lỗi phần cứng (PCIe/MCE) — nghi nguồn, RAM hoặc mainboard."),
@@ -268,19 +403,48 @@ def analyze(samples_and_records, kernel_events, clean) -> Dict:
     )
     for names, severity, text in kernel_rules:
         if any(name in by_category for name in names):
-            findings.append({"severity": severity, "text": text + examples(*names)})
+            if names == ("gpu",):
+                brands = _gpu_brands(gpu_events)
+                if brands:
+                    labels = ["Intel (i915)", "AMD (amdgpu)", "NVIDIA"]
+                    text = "Driver GPU %s lỗi/treo." % ", ".join(
+                        label for label in labels if label.split(" ")[0] in brands
+                    )
+                else:
+                    text = "Driver GPU lỗi/treo."
+                processes = _gpu_processes(gpu_events)
+                if processes:
+                    text += (
+                        " Gợi ý: tắt tăng tốc phần cứng của ứng dụng gây lỗi (%s), cập nhật kernel/Mesa."
+                        % ", ".join(processes)
+                    )
+                else:
+                    text += " Gợi ý: tắt tăng tốc phần cứng của ứng dụng gây lỗi, cập nhật kernel/Mesa."
+                findings.append({"severity": severity, "text": text + examples(*names), "_kernel_event": True})
+            else:
+                findings.append({"severity": severity, "text": text + examples(*names), "_kernel_event": True})
     if not findings and clean is False:
         findings.append(
             {
                 "severity": "warning",
-                "text": "Máy đơ đột ngột khi tải bình thường: nghi driver đồ họa / phần cứng (RAM, nguồn) / firmware SSD; xem docs/TROUBLESHOOTING.md",
+                "text": (
+                    "Máy đơ đột ngột khi tải bình thường: nghi driver đồ họa / phần cứng (RAM, nguồn) / "
+                    "firmware SSD; xem docs/TROUBLESHOOTING.md"
+                ),
             }
         )
     gap_note = ""
     if clean is False and last_ts is not None:
         gap_note = "Bản ghi cuối lúc %s" % _fmt_time(last_ts)
+    if clean is True:
+        for finding in findings:
+            if finding.get("severity") == "critical" and not finding.get("_kernel_event"):
+                finding["severity"] = "warning"
+    for finding in findings:
+        finding.pop("_kernel_event", None)
     return {
         "clean": clean,
+        "likely_cause": "gpu_hang" if gpu_hang_inferred else None,
         "last_sample_ts": last_ts,
         "gap_note": gap_note,
         "peaks": {key: value for key, value in peaks.items() if value is not None},
@@ -347,8 +511,9 @@ def build_report(boot_index=-1, state_directory=None, runner=util.run, classify=
         report["gap_note"] += ", journal cuối lúc %s" % journal_time
     report["current"] = current
     if report.get("clean") is None and records and not current:
-        # journal không đọc được: daemon ghi "stop" khi dừng bình thường (tắt máy) → dùng làm dấu hiệu
-        report["clean"] = any(record.get("type") == "stop" for record in records[-50:])
+        # journal không đọc được: chỉ bản ghi cuối cùng mới đủ chứng minh daemon dừng bình thường.
+        # Một lần restart có thể để lại "stop" trước các sample/start của cùng một boot.
+        report["clean"] = True if records[-1].get("type") == "stop" else None
     report["boot_index"] = boot_index
     report["boot_id"] = boot_id
     report["boot"] = selected
@@ -392,7 +557,7 @@ def format_report(report: Dict, color=False) -> str:
         lines.append("\nBáo cáo của freeze watchdog:")
         for freeze in report["freezes"]:
             lines.append(format_freeze(freeze))
-    lines.append("\nNguyên nhân khả dĩ:")
+    lines.append("\nGhi nhận:" if clean is True else "\nNguyên nhân khả dĩ:")
     symbols = {"critical": "[!!]", "warning": "[! ]", "info": "[i]"}
     if not report.get("findings"):
         lines.append("[i] Không thấy dấu hiệu bất thường.")

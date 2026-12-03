@@ -4,6 +4,8 @@ Mỗi luật rút từ snapshot ra một hoặc nhiều "phép đo" (key, value,
 cho mỗi phân vùng. Mỗi key có trạng thái riêng nên phân vùng này đầy không che phân vùng khác.
 """
 
+import shutil
+
 LEVELS = {"ok": 0, "warning": 1, "critical": 2}
 
 
@@ -22,13 +24,14 @@ class Alert:
 
 
 class _KeyState:
-    __slots__ = ("level", "candidate", "since", "last_alert")
+    __slots__ = ("candidate", "ctx", "last_alert", "level", "since")
 
     def __init__(self):
         self.level = "ok"  # mức đã báo
         self.candidate = "ok"  # mức đang quan sát, chờ đủ for_seconds
         self.since = None
         self.last_alert = None
+        self.ctx = {}  # ngữ cảnh lần đo gần nhất: để báo phục hồi đúng tên khi key biến mất
 
 
 class ThresholdRule:
@@ -46,15 +49,16 @@ class ThresholdRule:
         self.hysteresis = hysteresis
         self.states = {}
 
-    def _level_of(self, value, warning, critical, current):
+    def _level_of(self, value, warning, critical, current, hysteresis=None):
         # hysteresis: đang ở một mức thì phải tốt hơn ngưỡng một khoảng mới hạ mức (chống nhấp nháy)
         def worse(threshold, margin):
             if self.higher_is_worse:
                 return value >= threshold - margin
             return value <= threshold + margin
 
-        crit_margin = self.hysteresis if LEVELS[current] >= 2 else 0
-        warn_margin = self.hysteresis if LEVELS[current] >= 1 else 0
+        hysteresis = self.hysteresis if hysteresis is None else hysteresis
+        crit_margin = hysteresis if LEVELS[current] >= 2 else 0
+        warn_margin = hysteresis if LEVELS[current] >= 1 else 0
         if worse(critical, crit_margin):
             return "critical"
         if worse(warning, warn_margin):
@@ -74,7 +78,17 @@ class ThresholdRule:
                 continue
             seen.add(key)
             state = self.states.setdefault(key, _KeyState())
-            level = self._level_of(value, warning, critical, state.level)
+            state.ctx = ctx if isinstance(ctx, dict) else {}
+            ctx_warning = ctx.get("_warning") if isinstance(ctx, dict) else None
+            ctx_critical = ctx.get("_critical") if isinstance(ctx, dict) else None
+            ctx_hysteresis = ctx.get("_hysteresis") if isinstance(ctx, dict) else None
+            level = self._level_of(
+                value,
+                warning if ctx_warning is None else ctx_warning,
+                critical if ctx_critical is None else ctx_critical,
+                state.level,
+                ctx_hysteresis,
+            )
             if state.since is None or level != state.candidate:
                 state.candidate, state.since = level, now
             held = now - state.since >= hold
@@ -103,7 +117,13 @@ class ThresholdRule:
                         alerts.append(Alert(self.name, key, "info", title, body, value, recovered=True))
         for key in list(self.states):
             if key not in seen:
-                del self.states[key]
+                state = self.states.pop(key)
+                if state.level != "ok" and report_recovery:
+                    try:
+                        title, body = self.describe("ok", None, state.ctx)
+                    except (AttributeError, TypeError, ValueError):
+                        title, body = "{} {} đã trở lại bình thường".format(self.name, key), "Không cần làm gì thêm."
+                    alerts.append(Alert(self.name, key, "info", title, body, recovered=True))
         return alerts
 
     def _alert(self, key, level, value, ctx):
@@ -202,10 +222,12 @@ def _describe_io_pressure(level, value, snapshot):
 
 def _io_latency(snapshot):
     return [
-        ("await-" + str(d.get("device")), d.get("await_ms"), d)
+        (
+            "await-" + str(d.get("device")),
+            d.get("await_ms") if (d.get("util_percent") or 0) >= 5 else 0.0,
+            d,
+        )
         for d in _get(snapshot, "io") or []
-        # bỏ qua khi gần như không có I/O: 1 lệnh chậm lẻ không có ý nghĩa
-        if (d.get("util_percent") or 0) >= 5
     ]
 
 
@@ -220,18 +242,29 @@ def _describe_io_latency(level, value, disk):
 
 def _temperature(snapshot):
     sensors = [t for t in _get(snapshot, "thermal") or [] if t.get("temp_c") is not None]
-    if not sensors:
-        return []
-    hottest = max(sensors, key=lambda t: t["temp_c"])
-    return [("temp", hottest["temp_c"], dict(hottest, snapshot=snapshot))]
+    result = []
+    for sensor in sensors:
+        crit = sensor.get("crit_c")
+        high = sensor.get("high_c")
+        sane_crit = crit is not None and 40 < float(crit) < 130
+        warning = high if sane_crit and high is not None and 40 < float(high) < float(crit) else None
+        if sane_crit and warning is None:
+            warning = float(crit) - 5
+        context = dict(sensor, snapshot=snapshot)
+        if sane_crit:
+            context.update(_warning=warning, _critical=float(crit))
+        key = "{}:{}".format(sensor.get("chip") or "?", sensor.get("label") or "?")
+        result.append((key, sensor["temp_c"], context))
+    return result
 
 
 def _describe_temperature(level, value, sensor):
     if level == "ok":
         return _ok_text("Nhiệt độ")
     name = "{} {}".format(sensor.get("chip") or "", sensor.get("label") or "").strip()
+    limit = sensor.get("_critical") if level == "critical" else sensor.get("_warning")
     return (
-        f"Nhiệt độ cao: {value:.0f}°C",
+        "Nhiệt độ cao ở {}: {:.0f}°C (giới hạn {:.0f}°C)".format(name or "?", value, limit if limit is not None else 0),
         "Cảm biến {}. Ngốn CPU nhất: {}. Kiểm tra quạt/khe tản nhiệt.".format(
             name or "?", _top_cpu(sensor.get("snapshot") or {}) or "?"
         ),
@@ -239,27 +272,66 @@ def _describe_temperature(level, value, sensor):
 
 
 DISK_FULL_PERCENT = 90
+SMALL_PARTITION_MOUNTS = {"/boot", "/boot/efi", "/efi"}
+
+
+def disk_total_gb(disk):
+    for key in ("total_gb", "size_gb"):
+        if disk.get(key) is not None:
+            return float(disk[key])
+    free, used = disk.get("free_gb"), disk.get("used_percent")
+    if free is not None and used is not None and used < 100:
+        return float(free) / max(0.0001, 1.0 - float(used) / 100.0)
+    return None
+
+
+def is_small_partition(disk):
+    total = disk_total_gb(disk)
+    return disk.get("mount") in SMALL_PARTITION_MOUNTS or (total is not None and total < 2.0)
+
+
+def disk_is_full(disk):
+    used, free = disk.get("used_percent"), disk.get("free_gb")
+    if used is None:
+        return False
+    if is_small_partition(disk):
+        return used >= 98
+    return used >= 98 or (used >= 90 and free is not None and free < 1)
 
 
 def _disk_free(snapshot):
     out = []
     for d in _get(snapshot, "disks") or []:
         free, used = d.get("free_gb"), d.get("used_percent")
-        if free is not None and used is not None and used < DISK_FULL_PERCENT:
-            # phân vùng nhỏ (/boot, /boot/efi) luôn có ít GB trống: chỉ xét GB khi đã dùng >= 90%
-            free = float("inf")
-        out.append(("free-" + str(d.get("mount")), free, d))
+        if is_small_partition(d) and used is not None:
+            context = dict(d, _warning=5.0, _critical=2.0, _hysteresis=3.0)
+            out.append(("free-" + str(d.get("mount")), 100.0 - used, context))
+        else:
+            if free is not None and used is not None and used < DISK_FULL_PERCENT:
+                free = float("inf")
+            out.append(("free-" + str(d.get("mount")), free, d))
     return out
 
 
 def _describe_disk_free(level, value, disk):
     if level == "ok":
         return _ok_text("Dung lượng " + str(disk.get("mount")))
+    mount = disk.get("mount")
+    if mount in SMALL_PARTITION_MOUNTS:
+        hint = "Xóa kernel cũ không còn dùng trên /boot."
+    elif shutil.which("pacman"):
+        hint = "Dọn bộ nhớ đệm gói: `sudo pacman -Sc`, `paccache -r`, hoặc xóa file log cũ."
+    elif shutil.which("apt-get"):
+        hint = "Dọn bộ nhớ đệm gói: `sudo apt clean`, hoặc xóa file log cũ."
+    else:
+        hint = "Dọn file không cần thiết và `journalctl --vacuum-size=200M`."
     return (
-        "Phân vùng {} sắp đầy (còn {:.1f} GB)".format(disk.get("mount"), disk.get("free_gb") or 0),
-        "Đã dùng {}%. Ổ đầy làm hệ thống treo khi ghi. Dọn: `sudo apt clean`, `journalctl --vacuum-size=200M`.".format(
-            disk.get("used_percent", "?")
+        (
+            "Phân vùng {} sắp đầy (còn {:.1f} MB)".format(disk.get("mount"), disk.get("free_mb"))
+            if disk.get("free_mb") is not None
+            else "Phân vùng {} sắp đầy (còn {:.1f} GB)".format(disk.get("mount"), disk.get("free_gb") or 0)
         ),
+        "Đã dùng {}%. Ổ đầy làm hệ thống treo khi ghi. {}".format(disk.get("used_percent", "?"), hint),
     )
 
 
@@ -267,7 +339,7 @@ def _disk_readonly(snapshot):
     return [
         ("ro-" + str(d.get("mount")), 1 if d.get("readonly") else 0, d)
         for d in _get(snapshot, "disks") or []
-        if d.get("mount") in ("/", "/home", "/var", "/boot", "/boot/efi") or str(d.get("mount", "")).startswith("/home")
+        if d.get("mount") in ("/", "/home", "/var", "/boot", "/boot/efi", "/efi")
     ]
 
 
@@ -278,6 +350,71 @@ def _describe_readonly(level, value, disk):
         "Phân vùng {} bị chuyển sang chỉ-đọc".format(disk.get("mount")),
         "Kernel thường làm vậy khi phát hiện lỗi đĩa/filesystem. Sao lưu dữ liệu, xem `journalctl -k`,"
         " chạy fsck từ live USB.",
+    )
+
+
+def _battery_wear(snapshot):
+    return [
+        (item.get("name", "battery"), item.get("wear_percent"), item)
+        for item in _get(snapshot, "battery") or []
+        if item.get("wear_percent") is not None
+    ]
+
+
+def _describe_battery_wear(level, value, battery):
+    if level == "ok":
+        return _ok_text("Pin " + str(battery.get("name")))
+    return "Pin {} đã chai {:.0f}%".format(battery.get("name"), 100 - value), "Sức chứa đầy tối đa dưới 60% thiết kế."
+
+
+def _battery_not_charging(snapshot):
+    return [
+        (
+            item.get("name", "battery"),
+            1
+            if item.get("ac_online")
+            and item.get("capacity_percent", 100) < 95
+            and item.get("status") in ("Not charging", "Discharging")
+            else 0,
+            item,
+        )
+        for item in _get(snapshot, "battery") or []
+    ]
+
+
+def _describe_battery_not_charging(level, value, battery):
+    if level == "ok":
+        return _ok_text("Sạc pin " + str(battery.get("name")))
+    return "Pin {} không sạc".format(battery.get("name")), "Đang cắm AC nhưng trạng thái là {} ở mức {}%.".format(
+        battery.get("status"), battery.get("capacity_percent")
+    )
+
+
+def _failed_units(snapshot):
+    units = _get(snapshot, "failed_units") or []
+    return [("systemd", 1 if units else 0, {"units": units})]
+
+
+def _describe_failed_units(level, value, context):
+    if level == "ok":
+        return _ok_text("Systemd")
+    return "Systemd có unit lỗi", "Các unit lỗi: {}.".format(", ".join(context.get("units") or []))
+
+
+def _thermal_throttle(snapshot):
+    item = _get(snapshot, "thermal_throttle") or {}
+    value = item.get("throttled_percent")
+    return [] if value is None else [("cpu", value, item)]
+
+
+def _describe_thermal_throttle(level, value, context):
+    if level == "ok":
+        return _ok_text("Hạ xung nhiệt CPU")
+    minutes = max(1, int(round((context.get("window_seconds") or 600) / 60.0)))
+    return (
+        "CPU bị hạ xung nhiệt {:.0f}% thời gian".format(value),
+        "Trong {} phút qua CPU bị giảm xung {:.0f}% thời gian vì quá nóng — máy chậm hẳn. "
+        "Kiểm tra quạt/khe tản nhiệt, vệ sinh bụi, kê cao laptop.".format(minutes, value),
     )
 
 
@@ -294,6 +431,14 @@ def build_rules():
             "disk_free_gb", _disk_free, _describe_disk_free, higher_is_worse=False, hysteresis=0.5
         ),
         "disk_readonly": ThresholdRule("disk_readonly", _disk_readonly, _describe_readonly),
+        "battery_wear": ThresholdRule("battery_wear", _battery_wear, _describe_battery_wear, higher_is_worse=False),
+        "battery_not_charging": ThresholdRule(
+            "battery_not_charging", _battery_not_charging, _describe_battery_not_charging
+        ),
+        "failed_units": ThresholdRule("failed_units", _failed_units, _describe_failed_units),
+        "thermal_throttle": ThresholdRule(
+            "thermal_throttle", _thermal_throttle, _describe_thermal_throttle, hysteresis=3
+        ),
     }
 
 
@@ -315,5 +460,6 @@ class RuleEngine:
             settings.update(FIXED_SETTINGS.get(name, {}))
             if "warning" not in settings:
                 continue
-            alerts.extend(rule.evaluate(snapshot, settings, now, repeat, notify.get("recovered", True)))
+            rule_repeat = 0 if name == "battery_wear" else repeat
+            alerts.extend(rule.evaluate(snapshot, settings, now, rule_repeat, notify.get("recovered", True)))
         return alerts

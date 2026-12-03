@@ -47,8 +47,22 @@ def watchdog_status(path=WATCHDOG_STATUS, max_age=30):
             data = json.load(stream)
     except (OSError, ValueError):
         return None
-    if not isinstance(data, dict) or time.time() - data.get("ts", 0) > max_age:
+    if not isinstance(data, dict):
         return None
+    try:
+        fresh = abs(time.time() - float(data.get("ts", 0))) <= max_age
+    except (TypeError, ValueError):
+        fresh = False
+    if not fresh:
+        return None
+    pid = data.get("pid")
+    if pid is not None:
+        try:
+            os.kill(int(pid), 0)
+        except PermissionError:
+            pass
+        except (OSError, TypeError, ValueError):
+            return None
     return data
 
 

@@ -121,6 +121,31 @@ class TestClassifyGpu(unittest.TestCase):
         self.assertEqual(event["category"], "gpu")
         self.assertEqual(event["severity"], "warning")
 
+    def test_modern_gpu_and_filesystem_lines(self):
+        cases = [
+            ("i915 0000:00:02.0: [drm] Resetting chip for stopped heartbeat on rcs0", "critical"),
+            ("i915 0000:00:02.0: Resetting rcs0 for preemption time out", "critical"),
+            ("i915 0000:00:02.0: [drm] *ERROR* reset request timed out", "critical"),
+            ("xe 0000:03:00.0: [drm] GT0 reset due to hang", "critical"),
+            ("amdgpu 0000:0a:00.0: ring gfx timeout", "critical"),
+            ("FAT-fs (sda1): error, fat_get_cluster", "critical"),
+            ("EXT4-fs (sda1): Filesystem has been set read-only", "critical"),
+            ("BTRFS critical (device sda1): corruption", "critical"),
+            ("[drm] *ERROR* generic driver message", "warning"),
+        ]
+        for line, severity in cases:
+            with self.subTest(line=line):
+                event = classify(line)
+                self.assertIsNotNone(event)
+                self.assertEqual(
+                    event["category"],
+                    "gpu" if "drm" in line or "i915" in line or "xe " in line or "amdgpu" in line else "filesystem",
+                )
+                self.assertEqual(event["severity"], severity)
+
+    def test_unrelated_xid_is_unclassified(self):
+        self.assertIsNone(classify("r8169 0000:02:00.0: XID 541"))
+
 
 class TestClassifyThermal(unittest.TestCase):
     def test_thermal_cases(self):

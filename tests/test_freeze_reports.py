@@ -4,11 +4,26 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from healthwatch import freeze_reports as fr
 
 
 class FreezeReportTest(unittest.TestCase):
+    def test_future_status_and_dead_pid_are_rejected(self):
+        with tempfile.NamedTemporaryFile("w", delete=False) as stream:
+            json.dump({"ts": 2000, "pid": 99999999}, stream)
+            path = stream.name
+        try:
+            with mock.patch.object(fr.time, "time", return_value=1000):
+                self.assertIsNone(fr.watchdog_status(path, max_age=30))
+            with open(path, "w") as stream:
+                json.dump({"ts": 1000, "pid": 99999999}, stream)
+            with mock.patch.object(fr.time, "time", return_value=1000):
+                self.assertIsNone(fr.watchdog_status(path, max_age=30))
+        finally:
+            os.unlink(path)
+
     def test_load_filter_and_format(self):
         with tempfile.TemporaryDirectory() as d:
             report = {

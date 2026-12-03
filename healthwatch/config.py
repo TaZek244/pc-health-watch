@@ -40,10 +40,20 @@ DEFAULTS = {
         "kernel_log": {"enabled": True, "min_severity": "warning"},
         # Sức khỏe SSD qua smartctl (cần sudo không mật khẩu cho smartctl — xem README)
         "smart": {"enabled": True, "every_minutes": 60},
+        "battery_wear": {"enabled": True, "warning": 60, "critical": 60, "for_seconds": 0},
+        "battery_not_charging": {"enabled": True, "warning": 1, "critical": 1, "for_seconds": 300},
+        "failed_units": {"enabled": True, "warning": 1, "critical": 1, "for_seconds": 0},
+        "thermal_throttle": {
+            "enabled": True,
+            "warning": 10,
+            "critical": 30,
+            "for_seconds": 60,
+        },  # % thời gian bị hạ xung / 10 phút
     },
     # Thăm dò giao diện (gnome-shell/X/...) cho freeze watchdog: chỉ TIMEOUT mới tính là treo
     "gui_probe": {"enabled": True, "interval_seconds": 10, "timeout_seconds": 8},
     "notify": {
+        "command": None,  # hook desktop riêng, ví dụ ["my-notifier", "{severity}", "{title}", "{body}"]
         "desktop": True,  # notify-send
         "popup": True,  # cửa sổ GTK giữa màn hình cho mức critical
         "sound": True,  # tiếng bíp khi critical
@@ -56,7 +66,32 @@ DEFAULTS = {
             "enabled": False,
             "pressure_full_avg10": 40,  # PSI memory full avg10 vượt mức này...
             "for_seconds": 15,  # ...liên tục bấy lâu thì gửi SIGTERM tiến trình ngốn RAM nhất của bạn
-            "protect": ["gnome-shell", "Xorg", "Xwayland", "systemd", "pulseaudio", "pipewire", "sshd"],
+            "protect": [
+                "gnome-shell",
+                "Xorg",
+                "Xwayland",
+                "systemd",
+                "pulseaudio",
+                "pipewire",
+                "sshd",
+                "Hyprland",
+                "sway",
+                "kwin_wayland",
+                "kwin_x11",
+                "wayfire",
+                "niri",
+                "labwc",
+                "i3",
+                "wireplumber",
+                "pipewire-pulse",
+                "dbus-daemon",
+                "dbus-broker",
+                "dunst",
+                "mako",
+                "waybar",
+                "greetd",
+                "systemd-logind",
+            ],
         }
     },
 }
@@ -104,6 +139,19 @@ def load_config(path=None):
     if not isinstance(raw, dict):
         return config, f"{path} phải là một object JSON"
     config = _merge(config, raw)
+    # Danh sách người dùng bổ sung, nhưng các tiến trình nền mặc định luôn được bảo vệ.
+    default_protect = DEFAULTS["actions"]["relieve_memory"]["protect"]
+    configured_protect = config["actions"]["relieve_memory"].get("protect") or []
+    config["actions"]["relieve_memory"]["protect"] = list(dict.fromkeys(default_protect + configured_protect))
+    warning = None
+    notify_raw = raw.get("notify")
+    if isinstance(notify_raw, dict) and notify_raw.get("command") is not None:
+        command = notify_raw["command"]
+        if isinstance(command, list) and command and all(isinstance(item, str) and item for item in command):
+            config["notify"]["command"] = command
+        else:  # _merge không chép (mặc định None) → giữ None, vẫn xử lý phần còn lại của file
+            config["notify"]["command"] = None
+            warning = "notify.command phải là một list không rỗng gồm các chuỗi; bỏ qua cấu hình này"
     # Tương thích cấu hình cũ; khóa mới trong storage được ưu tiên nếu có mặt.
     if "recording" not in raw or not isinstance(raw.get("recording"), dict) or "normal_seconds" not in raw["recording"]:
         if "record_every_seconds" in raw and isinstance(raw["record_every_seconds"], (int, float)):
@@ -112,4 +160,4 @@ def load_config(path=None):
         if "retention_days" in raw:
             config["storage"]["retention_days"] = config["retention_days"]
     config["retention_days"] = config["storage"]["retention_days"]
-    return config, None
+    return config, warning

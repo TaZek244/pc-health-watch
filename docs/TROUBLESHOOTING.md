@@ -12,6 +12,7 @@ Kết hợp tài liệu này với hộp đen (`~/.local/state/pc-health-watch/b
 2. [Xử lý ngay khi máy đang đơ (Trước khi bấm nút nguồn)](#2-xử-lý-ngay-khi-máy-đang-đơ-trước-khi-bấm-nút-nguồn)
 3. [Điều tra sau khi phải Reset cứng (Post-mortem)](#3-điều-tra-sau-khi-phải-reset-cứng-post-mortem)
 4. [Các tham số Kernel (GRUB) hữu ích để thử nghiệm](#4-các-tham-số-kernel-grub-hữu-ích-để-thử-nghiệm)
+5. [GPU treo (i915 GPU HANG) và không reboot được](#5-gpu-treo-i915-gpu-hang-và-không-reboot-được)
 
 ---
 
@@ -19,6 +20,8 @@ Kết hợp tài liệu này với hộp đen (`~/.local/state/pc-health-watch/b
 
 ### 1.1. Hết RAM dẫn đến Thrashing (Swap nghẽn, thiếu Userspace OOM Killer)
 Ubuntu 20.04 mặc định chỉ tạo `/swapfile` 2GB và **không** cài sẵn `systemd-oomd` hay userspace OOM killer. Khi mở nhiều tab trình duyệt hoặc IDE nặng, kernel liên tục đẩy trang nhớ ra vào swap (thrashing), làm I/O bão hòa và giao diện GNOME đứng cứng hoàn toàn trước khi kernel kịp kích hoạt in-kernel OOM killer.
+
+`healthwatch` cũng chấp nhận `systemd-oomd` đang chạy thay cho `earlyoom`. Trên Arch, dùng `pacman`/`paccache` thay cho các lệnh `apt` tương ứng; phân vùng nhỏ như `/boot` được đánh giá theo phần trăm đã dùng thay vì số GB còn trống.
 
 - **Triệu chứng:** Chuột giật cục rồi đứng hẳn, đèn ổ cứng sáng liên tục, âm thanh có thể lặp lại vài giây cuối, máy đơ khi mở nhiều tab Chrome/Firefox/VS Code. Trong hộp đen `pc-health-watch`, `memory.available_mb` tụt sát 0, `pressure.memory.full_avg10` và `pressure.io.full_avg10` tăng vọt.
 - **Cách xác nhận:**
@@ -70,6 +73,7 @@ Driver đồ họa xung đột với kernel hoặc Xorg/Wayland là thủ phạm
     ```
   - [ ] **Với Intel (`i915`) / AMD (`amdgpu`) đời mới:** Nâng cấp lên kernel HWE (5.15) thay vì kernel GA (5.4) để có driver DRM mới hơn (xem mục 1.9).
   - [ ] Tắt Hardware Acceleration trong trình duyệt nếu chỉ đơ khi xem YouTube/WebGL.
+  - [ ] Nếu gặp đúng tình huống **`i915 GPU HANG` rồi đứng máy và bấm reboot không chạy**, xem hướng dẫn chi tiết ở [Mục 5](#5-gpu-treo-i915-gpu-hang-và-không-reboot-được).
 
 ---
 
@@ -310,7 +314,7 @@ Chạy lần lượt 4 lệnh sau để xem điều gì đã xảy ra ngay trư�
 | `memory.available_mb` < 300MB, `swap_used_percent` > 90%, `pressure.memory.full_avg10` cao liên tục; log hoàn toàn im lặng trước khi đứt | **Thrashing do hết RAM** (kernel bận swap đến mức không ghi được log mới) | [1.1](#11-hết-ram-dẫn-đến-thrashing-swap-nghẽn-thiếu-userspace-oom-killer) |
 | `Out of memory: Killed process ...` hoặc `page allocation failure` | **Hết RAM + Swap** (OOM Killer đã chạy nhưng quá muộn) | [1.1](#11-hết-ram-dẫn-đến-thrashing-swap-nghẽn-thiếu-userspace-oom-killer) |
 | `NVRM: Xid (PCI:0000:01:00): ...` hoặc `NVRM: GPU at ... has fallen off the bus` | **Lỗi Driver hoặc nguồn/nhiệt GPU NVIDIA** | [1.2](#12-lỗi-driver-gpu-nvidia-proprietary--nouveau--amd--intel-i915) |
-| `[drm:amdgpu_job_timedout]`, `i915 ... Resetting chip for stopped heartbeat` | **Treo Driver GPU AMD / Intel i915** (cần lên kernel HWE 5.15) | [1.2](#12-lỗi-driver-gpu-nvidia-proprietary--nouveau--amd--intel-i915), [1.9](#19-kernel-54-ga-quá-cũ-so-với-phần-cứng-mới) |
+| `[drm:amdgpu_job_timedout]`, `i915 ... [drm] GPU HANG: ecode ...`, `i915 ... Resetting chip for stopped heartbeat` | **Treo Driver GPU AMD / Intel i915** (tiến trình kẹt `D`, có thể làm reboot bị treo) | [1.2](#12-lỗi-driver-gpu-nvidia-proprietary--nouveau--amd--intel-i915), [1.9](#19-kernel-54-ga-quá-cũ-so-với-phần-cứng-mới), [5](#5-gpu-treo-i915-gpu-hang-và-không-reboot-được) |
 | `nvme nvme0: I/O ... timeout, aborting` hoặc `controller is down` | **SSD NVMe treo do tiết kiệm điện APST** hoặc lỗi firmware | [1.3](#13-lỗi-ssd-nvme-apst-sata-alpm-firmware-hoặc-cápkhe-cắm) |
 | `ata1.00: exception Emask ... timeout`, `DRDY ERR`, `blk_update_request: I/O error` | **SSD SATA lỗi cáp, khe cắm hoặc ALPM** | [1.3](#13-lỗi-ssd-nvme-apst-sata-alpm-firmware-hoặc-cápkhe-cắm) |
 | `EXT4-fs error ... Remounting filesystem read-only` hoặc `disks[*].readonly = true` | **Hỏng cấu trúc ext4** (cần `fsck` từ Live USB) hoặc SSD rớt kết nối | [1.4](#14-lỗi-filesystem-ext4-remount-read-only) |
@@ -369,3 +373,42 @@ Nếu nghi ngờ lỗi tiết kiệm điện phần cứng (NVMe, PCIe, CPU C-st
    ```bash
    cat /proc/cmdline
    ```
+
+---
+
+## 5. GPU treo (`i915 GPU HANG`) và không reboot được
+
+Đây là một tình huống đơ rất điển hình trên laptop dùng GPU tích hợp Intel (và có thể gặp tương tự trên AMD `amdgpu` hoặc NVIDIA): màn hình đóng băng, log hệ thống ngừng ghi, và kể cả khi bạn chuyển sang TTY/SSH để bấm `reboot` thì máy vẫn đứng im không khởi động lại.
+
+### 5.1. Cách nhận biết từ log và báo cáo `healthwatch report`
+- **Trong `journalctl -k -b -1`:** Xuất hiện một hoặc nhiều dòng `GPU HANG` (thường lặp lại cách nhau vài chục giây trước khi log tắt hẳn), ví dụ:
+  ```text
+  i915 0000:00:02.0: [drm] GPU HANG: ecode 12:1:85dffffb, in CanvasRenderer [12345]
+  ```
+  (Với các hãng GPU khác, các dòng tương đương gồm `amdgpu` ring timeout / GPU fault, `NVRM: Xid`, `GPU has fallen off the bus`, `nouveau ... SCHED_ERROR`).
+- **Trong hộp đen `pc-health-watch` và `healthwatch report`:**
+  - `healthwatch report` sẽ nhận diện đúng hãng GPU (Intel/AMD/NVIDIA) và khi máy mất log ngay sau `GPU HANG` sẽ đưa kết luận **`"Máy đơ do GPU treo"`** lên đầu báo cáo.
+  - Dấu hiệu dễ gây nhầm với lỗi ổ cứng: PSI `io full` có thể nhảy lên mức 13–36% trong khi ổ NVMe gần như rảnh (`util ~0,5%`). Lý do là các tiến trình bị kẹt ở trạng thái `D` (*uninterruptible sleep*) để **chờ GPU/driver DRM**, không phải chờ SSD; đồng thời daemon người dùng ngừng ghi nhịp tim và `systemd-journald` cũng ngừng ghi log.
+
+### 5.2. Vì sao bấm reboot (`systemctl reboot`) bị kẹt?
+Khi gọi `reboot` hoặc `systemctl reboot` theo cách thông thường, `systemd` sẽ lần lượt gửi `SIGTERM` rồi `SIGKILL` và chờ các dịch vụ/tiến trình thoát sạch trước khi unmount đĩa. Tuy nhiên, các tiến trình đang bị kẹt ở trạng thái **`D`** (đợi lệnh trong kernel driver GPU như `i915`) **không thể nhận tín hiệu và không thể bị `kill -9`**. Kết quả là quá trình tắt máy của `systemd` bị treo vô hạn và bạn không thể reboot bằng lệnh thường.
+
+### 5.3. Cách thoát an toàn (không cần giữ nút nguồn)
+Magic SysRq gửi lệnh trực tiếp tới kernel nên **không bị chặn bởi các tiến trình ở trạng thái `D`** — luôn đồng bộ dữ liệu xuống đĩa và khởi động lại sạch được.
+
+1. **Bật sẵn đầy đủ Magic SysRq (làm 1 lần khi máy đang chạy bình thường):**
+   ```bash
+   echo "kernel.sysrq = 1" | sudo tee /etc/sysctl.d/99-sysrq.conf
+   sudo sysctl --system
+   ```
+2. **Khi máy bị treo GPU và không reboot được:**
+   Giữ chặt **`Alt + SysRq`** (phím `PrtSc` / `Print Screen`, có thể cần giữ thêm `Fn` trên một số laptop) và bấm lần lượt từng phím, **mỗi phím cách nhau 2–3 giây**:
+   - **`R`** → **`E`** → **`I`** → **`S`** *(sync dữ liệu xuống SSD)* → **`U`** *(remount read-only)* → **`B`** *(reboot ngay lập tức)*.
+   *(Nếu còn kết nối SSH với quyền `root`, bạn cũng có thể ghi trực tiếp `s`, chờ 5 giây, `u`, chờ 2 giây, rồi `b` vào `/proc/sysrq-trigger`).*
+
+### 5.4. Cách phòng tránh và tự động cứu hộ
+- [ ] **Tắt tăng tốc phần cứng (Hardware Acceleration)** trong trình duyệt (nhất là khi log `GPU HANG` chỉ đích danh tiến trình như `CanvasRenderer` của Firefox/Chrome) hoặc trong các ứng dụng Electron/WebGL hay gây treo GPU.
+- [ ] **Cập nhật kernel, Mesa và firmware `i915`:** Driver đồ họa Intel/AMD và firmware `i915` (gói `linux-firmware`) thường xuyên có bản vá cho các lỗi `GPU HANG` và reset GPU. Hãy cập nhật định kỳ qua trình quản lý gói của hệ thống (`apt` trên Ubuntu — hoặc chuyển sang kernel HWE/bản Ubuntu mới hơn; `pacman -Syu` trên Arch).
+- [ ] **Bật Freeze Watchdog ở chế độ tự động reboot (`mode="act"`, `action="reboot"`):**
+  Tín hiệu thứ 4 (`gpu`) của `pc-health-watch-watchdog` phát hiện đúng tình huống có lỗi GPU mức `critical` trong `/dev/kmsg` kèm nhịp tim daemon người dùng cũ > 30 giây (hoặc GUI timeout) và sẽ tự động chạy `SysRq s → u → b` sau `gpu_action_after_seconds` (mặc định **120 giây** tính từ lúc tín hiệu bắt đầu) — thoát kẹt an toàn ngay cả khi `systemctl reboot` bó tay.
+  Chỉnh `/etc/pc-health-watch/watchdog.json` đặt `"mode": "act"`, `"action": "reboot"` rồi chạy `sudo systemctl restart pc-health-watch-watchdog` (xem chi tiết cài đặt và cách thử nghiệm ở [FREEZE-WATCHDOG.md](FREEZE-WATCHDOG.md)).

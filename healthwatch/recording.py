@@ -43,7 +43,8 @@ def compact(snapshot, full: bool = False) -> dict:
     snapshot = snapshot or {}
     result = {field: copy.deepcopy(snapshot.get(field)) for field in ("ts", "cpu", "memory", "pressure")}
     result["disks"] = [
-        _copy_fields(disk, ("mount", "free_gb", "used_percent", "readonly")) for disk in snapshot.get("disks") or []
+        _copy_fields(disk, ("mount", "total_gb", "free_gb", "free_mb", "used_percent", "readonly"))
+        for disk in snapshot.get("disks") or []
     ]
     io_items = snapshot.get("io") or []
     kept_io = []
@@ -58,9 +59,19 @@ def compact(snapshot, full: bool = False) -> dict:
     thermal = [item for item in snapshot.get("thermal") or [] if _number(item.get("temp_c"))]
     thermal.sort(key=lambda item: item.get("temp_c"), reverse=True)
     result["thermal"] = [
-        {"label": "{} {}".format(item.get("chip") or "", item.get("label") or "").strip(), "temp_c": item.get("temp_c")}
+        {
+            "chip": item.get("chip"),
+            "label": item.get("label"),
+            "temp_c": item.get("temp_c"),
+            "high_c": item.get("high_c"),
+            "crit_c": item.get("crit_c"),
+        }
         for item in thermal[:3]
     ]
+
+    result["battery"] = copy.deepcopy(snapshot.get("battery") or [])
+    result["failed_units"] = list(snapshot.get("failed_units") or [])
+    result["thermal_throttle"] = copy.deepcopy(snapshot.get("thermal_throttle") or {})
 
     top = snapshot.get("top") or {}
     memory_top = [item for item in top.get("memory") or [] if isinstance(item, dict)]

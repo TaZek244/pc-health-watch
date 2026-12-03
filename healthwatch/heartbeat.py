@@ -18,6 +18,8 @@ import threading
 import time
 from typing import List, Optional
 
+from . import util
+
 HEARTBEAT_NAME = "pc-health-watch-heartbeat.json"
 
 # Quá 120 giây không có nhịp tim mới thì file không còn đủ tin cậy để tắt máy:
@@ -206,13 +208,8 @@ class GuiMonitor:
 
 
 def heartbeat_path(uid=None) -> str:
-    """Đường dẫn file nhịp tim: ưu tiên XDG_RUNTIME_DIR, sau đó /run/user/<uid>."""
-    base = os.environ.get("XDG_RUNTIME_DIR")
-    if base:
-        return os.path.join(base, HEARTBEAT_NAME)
-    if uid is None:
-        uid = os.getuid()
-    return os.path.join("/run/user", str(uid), HEARTBEAT_NAME)
+    """Đường dẫn file nhịp tim trong thư mục runtime riêng của người dùng."""
+    return os.path.join(util.runtime_dir(uid), HEARTBEAT_NAME)
 
 
 class HeartbeatWriter:
@@ -339,6 +336,41 @@ def read_all_heartbeats(run_root="/run/user", verify=True) -> List[dict]:
         if heartbeat is not None:
             heartbeats.append(heartbeat)
     return heartbeats
+
+
+def _running_mono(heartbeat):
+    if not isinstance(heartbeat, dict) or heartbeat.get("status") != "running":
+        return None
+    try:
+        return float(heartbeat.get("mono"))
+    except (TypeError, ValueError):
+        return None
+
+
+def heartbeat_stuck(heartbeat, now_mono, stale_seconds=STALE_SECONDS) -> bool:
+    """Daemon người dùng còn sống (read_heartbeat đã xác minh PID) nhưng ngừng ghi nhịp tim quá `stale_seconds`.
+
+    Một mình dấu hiệu này KHÔNG đủ để tắt máy (daemon có thể bị dừng, kẹt vì lý do vô hại);
+    watchdog chỉ dùng nó khi kernel vừa báo GPU treo.
+    """
+    mono = _running_mono(heartbeat)
+    if mono is None:
+        return False
+    try:
+        return float(now_mono) - mono > stale_seconds
+    except (TypeError, ValueError):
+        return False
+
+
+def gui_failing(heartbeat, now_mono) -> bool:
+    """Nhịp tim còn tươi và lần thăm dò giao diện gần nhất bị TIMEOUT (gui=False)."""
+    mono = _running_mono(heartbeat)
+    if mono is None or heartbeat.get("gui") is not False:
+        return False
+    try:
+        return float(now_mono) - mono <= STALE_SECONDS
+    except (TypeError, ValueError):
+        return False
 
 
 def gui_hung(heartbeat, now_mono, hang_seconds=45) -> bool:

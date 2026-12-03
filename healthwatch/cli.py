@@ -43,7 +43,11 @@ def _daemon_status():
         with open(status_path(), encoding="utf-8") as stream:
             data = json.load(stream)
         os.kill(int(data["pid"]), 0)
-        if time.time() - (data.get("snapshot") or {}).get("ts", 0) > 120:
+        if abs(time.time() - float(data.get("ts", 0))) > 120:
+            return None
+        if data.get("boot_id") != util.boot_id() or int(data.get("uid")) != os.getuid():
+            return None
+        if "healthwatch" not in util.read_text(f"/proc/{int(data['pid'])}/cmdline", ""):
             return None
         return data
     except (OSError, ValueError, KeyError, TypeError):
@@ -97,12 +101,18 @@ def format_snapshot(snap, active=None):
     else:
         lines.append("PSI   kernel không hỗ trợ /proc/pressure (thêm psi=1 vào tham số kernel)")
     for disk in snap.get("disks") or []:
+        total_gb = disk.get("total_gb")
+        free_text = (
+            "{} MB".format(_fmt(disk.get("free_mb")))
+            if total_gb is not None and total_gb < 2
+            else "{} GB".format(_fmt(disk.get("free_gb"), "", 1))
+        )
         lines.append(
-            "Đĩa  {:<14} {} {:>6}  trống {} GB  {}{}".format(
+            "Đĩa  {:<14} {} {:>6}  trống {}  {}{}".format(
                 str(disk.get("mount"))[:14],
                 _bar(disk.get("used_percent"), 12),
                 _fmt(disk.get("used_percent"), "%", 1),
-                _fmt(disk.get("free_gb"), "", 1),
+                free_text,
                 disk.get("device") or "",
                 "  [CHỈ-ĐỌC!]" if disk.get("readonly") else "",
             )
@@ -128,6 +138,27 @@ def format_snapshot(snap, active=None):
                 for t in temps
             )
         )
+    for battery in snap.get("battery") or []:
+        capacity = battery.get("wear_percent")
+        wear_text = _fmt(100 - capacity) if capacity is not None else "—"
+        lines.append(
+            "Pin   {} {}%  sức chứa {}% so với thiết kế (chai {}%)  trạng thái {}".format(
+                battery.get("name"),
+                _fmt(battery.get("capacity_percent")),
+                _fmt(capacity),
+                wear_text,
+                battery.get("status") or "?",
+            )
+        )
+    throttle = snap.get("thermal_throttle") or {}
+    if throttle.get("throttled_percent") is not None:
+        lines.append(
+            "CPU   hạ xung nhiệt {:.1f}% thời gian trong {} phút qua".format(
+                throttle["throttled_percent"], max(1, int(round((throttle.get("window_seconds") or 0) / 60.0)))
+            )
+        )
+    if snap.get("failed_units"):
+        lines.append("Unit lỗi: " + ", ".join(snap["failed_units"]))
     top = snap.get("top") or {}
     if top.get("memory"):
         lines.append(
@@ -160,7 +191,16 @@ def cmd_status(args):
         time.sleep(1)
         snap, active, source = collector.sample(), None, "đo trực tiếp (daemon không chạy)"
     if args.json:
-        print(json.dumps({"source": source, "snapshot": snap, "active": active}, ensure_ascii=False, indent=2))
+        ranks = {"ok": 0, "info": 0, "warning": 1, "critical": 2}
+        worst_rank = max((ranks.get(alert.get("severity"), 0) for alert in active or []), default=0)
+        level = {0: "ok", 1: "warning", 2: "critical"}[worst_rank]
+        print(
+            json.dumps(
+                {"source": source, "version": __version__, "level": level, "snapshot": snap, "active": active},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         return 0
     print(f"PC Health Watch {__version__} — nguồn: {source}\n")
     print(format_snapshot(snap, active))
@@ -173,7 +213,9 @@ def cmd_status(args):
             if wd.get("frozen")
             else "bình thường"
         )
-        print("\nWatchdog: mode={} → {} sau 5 phút đơ — {}".format(wd.get("mode"), wd.get("action"), state))
+        after = wd.get("action_after_seconds")
+        delay = "sau {:.0f} phút đơ".format(after / 60.0) if isinstance(after, (int, float)) else "khi đơ quá lâu"
+        print("\nWatchdog: mode={} → {} {} — {}".format(wd.get("mode"), wd.get("action"), delay, state))
     return 0
 
 
@@ -347,11 +389,27 @@ def _check_rows():
         "có" if shutil.which("notify-send") else "thiếu",
         _pkg("libnotify-bin", "libnotify"),
     )
+    notify_command = config_mod.load_config()[0]["notify"].get("command")
+    if notify_command:
+        executable = os.path.expandvars(os.path.expanduser(notify_command[0]))
+        if not os.path.dirname(executable):
+            executable = shutil.which(executable) or ""
+        hook_ok = bool(executable and os.access(executable, os.X_OK))
+        add(
+            hook_ok,
+            "notify.command",
+            "có thể chạy" if hook_ok else "không tìm thấy file thực thi",
+            "hook trỏ tới file không tồn tại — cảnh báo sẽ dùng notify-send dự phòng; sửa hoặc xoá "
+            "notify.command trong {}".format(config_mod.default_path()),
+        )
     try:
-        import gi  # noqa: F401
+        import gi
+
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk  # noqa: F401
 
         add(True, "python3-gi (popup)", "có")
-    except ImportError:
+    except (ImportError, ValueError):
         add(False, "python3-gi (popup)", "thiếu", _pkg("python3-gi gir1.2-gtk-3.0", "python-gobject gtk3"))
     code_d, out_d = util.run(["systemctl", "--user", "is-active", "pc-health-watch"], timeout=3)
     add(

@@ -67,7 +67,14 @@ def storage_usage(directory) -> dict:
 
 class Recorder:
     def __init__(
-        self, directory=None, boot=None, retention_days=14, clock=time.time, max_total_mb=200, compress_after_days=1
+        self,
+        directory=None,
+        boot=None,
+        retention_days=14,
+        clock=time.time,
+        mono_clock=time.monotonic,
+        max_total_mb=200,
+        compress_after_days=1,
     ):
         self.directory = directory or util.state_dir()
         self.boot = boot or util.boot_id()
@@ -75,11 +82,13 @@ class Recorder:
         self.max_total_mb = max_total_mb
         self.compress_after_days = compress_after_days
         self.clock = clock
+        self.mono_clock = mono_clock
         self._stream = None
         self._day = None
         self._last_maintenance = float("-inf")
         self.failed = False
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self.maintenance_in_write = True
 
     def path_for(self, day):
         return os.path.join(self.directory, f"blackbox-{day}.jsonl")
@@ -92,7 +101,7 @@ class Recorder:
         os.makedirs(self.directory, exist_ok=True)
         self._stream = open(self.path_for(day), "a", encoding="utf-8")
         self._day = day
-        self._last_maintenance = self.clock()
+        self._last_maintenance = self.mono_clock()
         self.compress_old(self.clock())
         self.enforce_limits(self.clock())
         return self._stream
@@ -109,10 +118,11 @@ class Recorder:
         try:
             stream = self._open()
             now = self.clock()
-            if now - self._last_maintenance >= 3600:
+            mono_now = self.mono_clock()
+            if self.maintenance_in_write and mono_now - self._last_maintenance >= 3600:
                 self.compress_old(now)
                 self.enforce_limits(now)
-                self._last_maintenance = now
+                self._last_maintenance = mono_now
             stream.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
@@ -139,7 +149,7 @@ class Recorder:
             source = os.path.join(self.directory, name)
             temporary = source + ".tmp"
             try:
-                with open(source, "rb") as input_stream, gzip.open(temporary, "wb") as output_stream:
+                with open(source, "rb") as input_stream, gzip.open(temporary, "wb", compresslevel=6) as output_stream:
                     while True:
                         chunk = input_stream.read(1024 * 1024)
                         if not chunk:
@@ -147,7 +157,19 @@ class Recorder:
                         output_stream.write(chunk)
                 with open(temporary, "rb") as check:
                     os.fsync(check.fileno())
-                os.replace(temporary, source + ".gz")
+                target = source + ".gz"
+                if os.path.exists(target):
+                    with open(temporary, "rb") as input_stream, open(target, "ab") as output_stream:
+                        while True:
+                            chunk = input_stream.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            output_stream.write(chunk)
+                        output_stream.flush()
+                        os.fsync(output_stream.fileno())
+                    os.unlink(temporary)
+                else:
+                    os.replace(temporary, target)
                 os.unlink(source)
             except OSError:
                 try:
@@ -191,13 +213,21 @@ class Recorder:
         self.enforce_limits(self.clock())
 
     def close(self):
-        if self._stream is not None:
-            try:
-                self._stream.close()
-            except OSError:
-                pass
-        self._stream = None
-        self._day = None
+        """Đóng file hiện tại; có thể gọi nhiều lần và an toàn giữa các luồng."""
+        with self._lock:
+            if self._stream is not None:
+                try:
+                    self._stream.close()
+                except OSError:
+                    pass
+            self._stream = None
+            self._day = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
 
 
 def read_recent(directory=None, seconds=600, now=None):
@@ -206,4 +236,15 @@ def read_recent(directory=None, seconds=600, now=None):
     now = time.time() if now is None else now
     # chỉ mở các file đủ phủ khoảng thời gian cần (mỗi file 1 ngày) — không giải nén cả 14 ngày
     names = _files(directory)[-(int(seconds // 86400) + 2) :]
-    return [record for record in iter_records(directory, names) if record.get("ts", 0) >= now - seconds]
+    records = []
+    for record in iter_records(directory, names):
+        try:
+            timestamp = float(record.get("ts", 0) or 0)
+        except (TypeError, ValueError):
+            timestamp = 0
+        # Event cũ từng bị ghi bằng CLOCK_MONOTONIC; vẫn cho hiện trong history thay vì loại nhầm.
+        if record.get("type") == "event" and timestamp < 10**9:
+            records.append(record)
+        elif timestamp >= now - seconds:
+            records.append(record)
+    return records

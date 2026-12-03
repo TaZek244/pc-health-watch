@@ -29,7 +29,8 @@ class SystemCollectorTest(unittest.TestCase):
         write_file(
             root,
             "proc/meminfo",
-            "MemTotal:       102400 kB\nMemAvailable:    51200 kB\nSwapTotal:       2048 kB\nSwapFree:        1024 kB\n",
+            "MemTotal:       102400 kB\nMemAvailable:    51200 kB\n"
+            "SwapTotal:       2048 kB\nSwapFree:        1024 kB\n",
         )
         write_file(root, "proc/pressure/cpu", "some avg10=1.20 avg60=0.50 avg300=0.10 total=1\n")
         write_file(

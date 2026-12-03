@@ -38,6 +38,22 @@ def cfg():
 
 
 class ConfigTest(unittest.TestCase):
+    def test_protect_defaults_are_kept_and_names_are_case_insensitive(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump({"actions": {"relieve_memory": {"protect": ["MyApp"]}}}, f)
+        try:
+            c, _ = config_mod.load_config(f.name)
+        finally:
+            os.unlink(f.name)
+        self.assertIn("Hyprland", c["actions"]["relieve_memory"]["protect"])
+        self.assertIn("MyApp", c["actions"]["relieve_memory"]["protect"])
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "proc", "42"))
+            with open(os.path.join(root, "proc", "42", "status"), "w") as stream:
+                stream.write("Uid:\t{}\n".format(os.getuid()))
+            snapshot = {"top": {"memory": [{"pid": 42, "name": "HYPRLAND"}]}}
+            self.assertIsNone(daemon_mod.pick_victim(snapshot, {"hyprland"}, root=root))
+
     def test_merge_partial_and_reject_bad_types(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
             json.dump(
@@ -119,7 +135,9 @@ class RuleTest(unittest.TestCase):
         s["disks"] = [{"mount": "/boot", "used_percent": 43.0, "free_gb": 0.3, "readonly": False}]
         self.assertFalse([a for a in self.engine.evaluate(s, 0) if a.rule == "disk_free_gb"])
         s["disks"][0].update(used_percent=97.0, free_gb=0.02)
-        self.assertEqual([a.severity for a in self.engine.evaluate(s, 1) if a.rule == "disk_free_gb"], ["critical"])
+        self.assertEqual([a.severity for a in self.engine.evaluate(s, 1) if a.rule == "disk_free_gb"], ["warning"])
+        s["disks"][0]["used_percent"] = 98.0
+        self.assertEqual([a.severity for a in self.engine.evaluate(s, 2) if a.rule == "disk_free_gb"], ["critical"])
 
     def test_missing_pressure_is_ignored(self):
         s = snap()
@@ -133,8 +151,40 @@ class RuleTest(unittest.TestCase):
         alerts = [a for t in range(0, 60, 5) for a in engine.evaluate(snap(temp=99), t)]
         self.assertFalse(any(a.rule == "temperature" for a in alerts))
 
+    def test_missing_key_reports_recovery(self):
+        c = cfg()
+        c["rules"]["memory_used"]["for_seconds"] = 0
+        engine = RuleEngine(c)
+        self.assertEqual([a.severity for a in engine.evaluate(snap(mem=91), 0) if a.rule == "memory_used"], ["warning"])
+        recovered = engine.evaluate(dict(snap(), memory={}), 5)
+        self.assertTrue(any(a.rule == "memory_used" and a.recovered for a in recovered))
+
+    def test_idle_disk_recovers_latency_alert(self):
+        c = cfg()
+        c["rules"]["io_latency"]["for_seconds"] = 0
+        engine = RuleEngine(c)
+        hot = snap(await_ms=500)
+        self.assertTrue(any(a.rule == "io_latency" for a in engine.evaluate(hot, 0)))
+        idle = snap(await_ms=500)
+        idle["io"][0]["util_percent"] = 0
+        self.assertTrue(any(a.rule == "io_latency" and a.recovered for a in engine.evaluate(idle, 1)))
+
 
 class RecorderTest(unittest.TestCase):
+    def test_compress_appends_to_existing_gzip(self):
+        with tempfile.TemporaryDirectory() as d:
+            source = os.path.join(d, "blackbox-2026-11-20.jsonl")
+            target = source + ".gz"
+            with open(source, "w", encoding="utf-8") as stream:
+                stream.write('{"part": 2}\n')
+            import gzip
+
+            with gzip.open(target, "wt", encoding="utf-8") as stream:
+                stream.write('{"part": 1}\n')
+            Recorder(d, compress_after_days=1).compress_old(1795564800)
+            records = list(__import__("healthwatch.recorder", fromlist=["iter_records"]).iter_records(d))
+            self.assertEqual([item["part"] for item in records], [1, 2])
+
     def test_write_read_and_truncated_line(self):
         with tempfile.TemporaryDirectory() as d:
             rec = Recorder(d, boot="b-1", clock=lambda: 1000.0)
@@ -158,8 +208,16 @@ class RecorderTest(unittest.TestCase):
             old = os.path.join(d, "blackbox-2000-01-01.jsonl")
             open(old, "w").close()
             os.utime(old, (0, 0))
-            Recorder(d, boot="x", retention_days=1).write("start")
+            rec = Recorder(d, boot="x", retention_days=1)
+            self.addCleanup(rec.close)
+            rec.write("start")
             self.assertFalse(os.path.exists(old))
+
+    def test_context_manager_closes_recorder(self):
+        with tempfile.TemporaryDirectory() as d:
+            with Recorder(d, boot="x") as rec:
+                rec.write("start")
+            self.assertIsNone(rec._stream)
 
 
 class FakeCollector:
@@ -193,6 +251,7 @@ class DaemonTest(unittest.TestCase):
             notifier=notifier,
             follower_factory=lambda cb: None,
         )
+        self.addCleanup(d.recorder.close)
         return d, notifier
 
     def test_tick_records_and_alerts(self):
@@ -214,6 +273,22 @@ class DaemonTest(unittest.TestCase):
         d.events.put(dict(ev))
         d.drain_events(500.0)
         self.assertEqual(len(notifier.sent), 2)
+
+    def test_kernel_event_uses_wall_clock_timestamp(self):
+        d, _ = self.make([snap()])
+        d.events.put({"category": "disk", "severity": "critical", "summary": "Lỗi", "line": "x"})
+        d.drain_events(123.0)
+        records = [r for r in read_recent(self.tmp.name, seconds=10**12, now=10**12) if r["type"] == "event"]
+        self.assertGreater(records[0]["ts"], 10**9)
+
+    def test_reload_clears_active_disabled_rule(self):
+        d, _ = self.make([snap()])
+        d.active["temperature:temp"] = {"rule": "temperature"}
+        disabled = cfg()
+        disabled["rules"]["temperature"]["enabled"] = False
+        with mock.patch.object(config_mod, "load_config", return_value=(disabled, None)):
+            d.reload()
+        self.assertNotIn("temperature:temp", d.active)
 
     def test_relieve_memory_disabled_by_default(self):
         d, notifier = self.make([snap(psi_mem=90)])
