@@ -62,6 +62,8 @@ The user daemon normally runs through systemd. The CLI can read its current stat
 | `healthwatch status` | Current health status; add `--json` for JSON. |
 | `healthwatch history` | Recent black-box data; `-m N`/`--minutes N` selects minutes (default: 15), and `--json` outputs JSON. |
 | `healthwatch report` | Analyze the previous boot; `--boot N` selects a journal boot index (default: `-1`), and `--json` outputs JSON. |
+| `healthwatch alerts` | Group alerts from the last 24 hours; use `--hours N` and `--json`. |
+| `healthwatch export` | Create an anonymized support bundle; use `--hours N`, `--out PATH`, `--summary`, or `--json`. |
 | `healthwatch storage` | Show black-box storage; add `--prune` to compress and enforce limits immediately. |
 | `healthwatch check` | Check Python, PSI, logs, permissions, OOM handling, SMART, notifications, daemon, and watchdog status. |
 | `healthwatch test-alert` | Send a warning test alert; add `--critical` for a critical alert. |
@@ -98,12 +100,12 @@ Default alert thresholds are:
 | Disk free space (on partitions at least 90% full) | 5 GB | 1 GB | immediate |
 | Battery wear | below 60% of design capacity | below 60% | once per day |
 | Battery not charging on AC | capacity below 95% | same | 5 min |
-| Failed systemd units | one or more unit names | same | immediate; checked every 10 min |
+| Failed systemd units | one or more unit names (wait-online mặc định được bỏ qua) | 3 unit | immediate; checked every 10 min |
 | CPU thermal throttling (share of time the package was throttled, last 10 min) | 10% | 30% | 60 s |
 
-Kernel-log and SMART rules are enabled by default; SMART is checked every 60 minutes. Battery and thermal
-throttling are silently skipped when the relevant sysfs files are missing. Notifications are enabled, critical alerts
-repeat every 10 minutes, and sound is enabled by default. The daemon samples every 5 seconds. The black box stores
+Kernel-log and SMART rules are enabled by default; SMART is checked every 6 hours. Battery and thermal
+throttling are silently skipped when the relevant sysfs files are missing. Notifications are enabled, only critical
+recoveries are announced by default, dangerous rules repeat every 10 minutes, and sound is enabled by default. The daemon samples every 5 seconds. The black box stores
 a compact record every 30 seconds when the system is healthy and a full record on every sample under load (RAM ≥ 80%,
 swap ≥ 50%, rising PSI, high iowait, ≥ 85°C, or an active alert), continuing for 120 seconds after conditions clear.
 Storage defaults to 14 days and 200 MB.
@@ -115,7 +117,7 @@ Example override:
   "rules": {
     "memory_used": {"warning": 85, "critical": 95, "for_seconds": 15}
   },
-  "notify": {"sound": false, "repeat_minutes": 5},
+  "notify": {"sound": false, "repeat_minutes": 5, "repeat_rules": null, "recovered": "critical", "min_severity": "warning"},
   "storage": {"retention_days": 7, "max_total_mb": 100}
 }
 ```

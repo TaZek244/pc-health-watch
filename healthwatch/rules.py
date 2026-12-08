@@ -4,17 +4,18 @@ Mỗi luật rút từ snapshot ra một hoặc nhiều "phép đo" (key, value,
 cho mỗi phân vùng. Mỗi key có trạng thái riêng nên phân vùng này đầy không che phân vùng khác.
 """
 
+import fnmatch
 import shutil
 
 LEVELS = {"ok": 0, "warning": 1, "critical": 2}
 
 
 class Alert:
-    __slots__ = ("rule", "key", "severity", "title", "body", "value", "recovered")
+    __slots__ = ("rule", "key", "severity", "title", "body", "value", "recovered", "previous")
 
-    def __init__(self, rule, key, severity, title, body, value=None, recovered=False):
+    def __init__(self, rule, key, severity, title, body, value=None, recovered=False, previous=None):
         self.rule, self.key, self.severity = rule, key, severity
-        self.title, self.body, self.value, self.recovered = title, body, value, recovered
+        self.title, self.body, self.value, self.recovered, self.previous = title, body, value, recovered, previous
 
     def to_dict(self):
         return {name: getattr(self, name) for name in self.__slots__}
@@ -112,18 +113,18 @@ class ThresholdRule:
                 if held:
                     was = state.level
                     state.level = level
-                    if level == "ok" and report_recovery and was != "ok":
+                    if level == "ok" and was != "ok":
                         title, body = self.describe("ok", value, ctx)
-                        alerts.append(Alert(self.name, key, "info", title, body, value, recovered=True))
+                        alerts.append(Alert(self.name, key, "info", title, body, value, recovered=True, previous=was))
         for key in list(self.states):
             if key not in seen:
                 state = self.states.pop(key)
-                if state.level != "ok" and report_recovery:
+                if state.level != "ok":
                     try:
                         title, body = self.describe("ok", None, state.ctx)
                     except (AttributeError, TypeError, ValueError):
                         title, body = "{} {} đã trở lại bình thường".format(self.name, key), "Không cần làm gì thêm."
-                    alerts.append(Alert(self.name, key, "info", title, body, recovered=True))
+                    alerts.append(Alert(self.name, key, "info", title, body, recovered=True, previous=state.level))
         return alerts
 
     def _alert(self, key, level, value, ctx):
@@ -211,12 +212,18 @@ def _io_pressure(snapshot):
 def _describe_io_pressure(level, value, snapshot):
     if level == "ok":
         return _ok_text("Áp lực ổ đĩa")
-    busiest = max(_get(snapshot, "io") or [{}], key=lambda d: d.get("util_percent") or 0)
+    ios = _get(snapshot, "io") or []
+    busiest = max(ios or [{}], key=lambda d: d.get("util_percent") or 0)
+    details = []
+    if (busiest.get("util_percent") or 0) >= 20:
+        details.append("Ổ {} bận {}%".format(busiest.get("device", "?"), busiest.get("util_percent", "?")))
+    top = (_get(snapshot, "top") or {}).get("io") or []
+    if top:
+        details.append("Tiến trình I/O nhiều nhất: {}".format(top[0].get("name") or "?"))
+    suffix = (" " + "; ".join(details) + ".") if details else ""
     return (
         f"Nghẽn ổ đĩa {value:.0f}% thời gian",
-        "Ổ {} bận {}%. Có thể do swap, chép file lớn hoặc SSD có vấn đề.".format(
-            busiest.get("device", "?"), busiest.get("util_percent", "?")
-        ),
+        f"Mọi tác vụ phải chờ ổ đĩa {value:.0f}% thời gian trong 10 giây qua.{suffix} Có thể do swap, chép file lớn hoặc SSD có vấn đề.",
     )
 
 
@@ -264,7 +271,9 @@ def _describe_temperature(level, value, sensor):
     name = "{} {}".format(sensor.get("chip") or "", sensor.get("label") or "").strip()
     limit = sensor.get("_critical") if level == "critical" else sensor.get("_warning")
     return (
-        "Nhiệt độ cao ở {}: {:.0f}°C (giới hạn {:.0f}°C)".format(name or "?", value, limit if limit is not None else 0),
+        "Nhiệt độ cao ở {}: {:.0f}°C{}".format(
+            name or "?", value, " (giới hạn {:.0f}°C)".format(limit) if limit is not None else ""
+        ),
         "Cảm biến {}. Ngốn CPU nhất: {}. Kiểm tra quạt/khe tản nhiệt.".format(
             name or "?", _top_cpu(sensor.get("snapshot") or {}) or "?"
         ),
@@ -391,14 +400,19 @@ def _describe_battery_not_charging(level, value, battery):
 
 
 def _failed_units(snapshot):
-    units = _get(snapshot, "failed_units") or []
-    return [("systemd", 1 if units else 0, {"units": units})]
+    return [("systemd", len(_get(snapshot, "failed_units") or []), {"units": _get(snapshot, "failed_units") or []})]
 
 
 def _describe_failed_units(level, value, context):
     if level == "ok":
         return _ok_text("Systemd")
-    return "Systemd có unit lỗi", "Các unit lỗi: {}.".format(", ".join(context.get("units") or []))
+    units = ", ".join(context.get("units") or [])
+    return (
+        "Systemd có unit lỗi",
+        "Các unit lỗi: {}. Kiểm tra `systemctl status <unit>`; sau khi xử lý dùng `systemctl reset-failed`.".format(
+            units
+        ),
+    )
 
 
 def _thermal_throttle(snapshot):
@@ -454,12 +468,23 @@ class RuleEngine:
     def evaluate(self, snapshot, now):
         notify = self.config["notify"]
         repeat = notify.get("repeat_minutes", 10) * 60
+        repeat_rules = notify.get("repeat_rules", "__legacy__")
         alerts = []
         for name, rule in self.rules.items():
             settings = dict(self.config["rules"].get(name, {}))
             settings.update(FIXED_SETTINGS.get(name, {}))
             if "warning" not in settings:
                 continue
+            if name == "failed_units":
+                ignored = settings.get("ignore") or []
+                units = [
+                    u
+                    for u in (_get(snapshot, "failed_units") or [])
+                    if not any(fnmatch.fnmatchcase(u, p) for p in ignored)
+                ]
+                snapshot = dict(snapshot or {}, failed_units=units)
             rule_repeat = 0 if name == "battery_wear" else repeat
-            alerts.extend(rule.evaluate(snapshot, settings, now, rule_repeat, notify.get("recovered", True)))
+            if repeat_rules != "__legacy__":
+                rule_repeat = rule_repeat if repeat_rules is None or name in repeat_rules else 0
+            alerts.extend(rule.evaluate(snapshot, settings, now, rule_repeat))
         return alerts

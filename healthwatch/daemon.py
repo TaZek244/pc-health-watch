@@ -149,6 +149,9 @@ class Daemon:
         record = {"rule": rule, "key": key, "severity": severity, "title": title, "body": body, "value": value}
         self.recorder.write("alert", record)
         log(f"[{severity}] {title} — {body}")
+        minimum = SEVERITY_RANK.get((self.config.get("notify") or {}).get("min_severity", "warning"), 1)
+        if SEVERITY_RANK.get(severity, 0) < minimum:
+            return
         self.notifier.send(severity, title, body, tag=tag or "hw-" + rule)
 
     # ---------------------------------------------------------------- luồng phụ
@@ -296,9 +299,18 @@ class Daemon:
                 self.active.pop(ident, None)
             else:
                 self.active[ident] = alert.to_dict()
-            self.emit(
-                alert.severity, alert.title, alert.body, alert.rule, alert.key, tag="hw-" + ident, value=alert.value
-            )
+            if alert.recovered:
+                self.recorder.write("alert", alert.to_dict())
+                log(f"[info] {alert.title} — {alert.body}")
+                recovered = (self.config.get("notify") or {}).get("recovered", "critical")
+                should_notify = recovered is True or (recovered == "critical" and alert.previous == "critical")
+                minimum = SEVERITY_RANK.get((self.config.get("notify") or {}).get("min_severity", "warning"), 1)
+                if should_notify and SEVERITY_RANK.get(alert.previous, 0) >= minimum:
+                    self.notifier.send("info", alert.title, alert.body, tag="hw-" + ident)
+            else:
+                self.emit(
+                    alert.severity, alert.title, alert.body, alert.rule, alert.key, tag="hw-" + ident, value=alert.value
+                )
         decision = dict(snapshot or {})
         decision["active_alerts"] = list(self.active.values())
         elevated = is_elevated(decision, self.config)

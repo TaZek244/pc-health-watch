@@ -39,10 +39,16 @@ DEFAULTS = {
         # Lỗi kernel nguy hiểm trong journal (I/O error, OOM, hung task, GPU...)
         "kernel_log": {"enabled": True, "min_severity": "warning"},
         # Sức khỏe SSD qua smartctl (cần sudo không mật khẩu cho smartctl — xem README)
-        "smart": {"enabled": True, "every_minutes": 60},
+        "smart": {"enabled": True, "every_minutes": 360},
         "battery_wear": {"enabled": True, "warning": 60, "critical": 60, "for_seconds": 0},
         "battery_not_charging": {"enabled": True, "warning": 1, "critical": 1, "for_seconds": 300},
-        "failed_units": {"enabled": True, "warning": 1, "critical": 1, "for_seconds": 0},
+        "failed_units": {
+            "enabled": True,
+            "warning": 1,
+            "critical": 3,
+            "for_seconds": 0,
+            "ignore": ["NetworkManager-wait-online.service", "systemd-networkd-wait-online.service"],
+        },
         "thermal_throttle": {
             "enabled": True,
             "warning": 10,
@@ -58,7 +64,18 @@ DEFAULTS = {
         "popup": True,  # cửa sổ GTK giữa màn hình cho mức critical
         "sound": True,  # tiếng bíp khi critical
         "repeat_minutes": 10,  # nhắc lại cảnh báo critical còn kéo dài
-        "recovered": True,  # báo khi đã trở lại bình thường
+        "repeat_rules": [
+            "memory_pressure",
+            "memory_used",
+            "swap_used",
+            "temperature",
+            "disk_free_gb",
+            "disk_readonly",
+            "io_latency",
+            "smart",
+        ],
+        "recovered": "critical",  # chỉ báo phục hồi của cảnh báo critical
+        "min_severity": "warning",  # info chỉ ghi hộp đen và log
     },
     # Hành động cứu máy. TẮT mặc định — bật nếu bạn chấp nhận tool tự đóng ứng dụng.
     "actions": {
@@ -113,7 +130,9 @@ def _merge(base, override):
             if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
                 base[key] = value
         elif isinstance(current, list):
-            if isinstance(value, list) and all(isinstance(x, str) for x in value):
+            if value is None:
+                base[key] = None
+            elif isinstance(value, list) and all(isinstance(x, str) for x in value):
                 base[key] = value
         elif isinstance(current, str):
             if isinstance(value, str):
@@ -152,6 +171,16 @@ def load_config(path=None):
         else:  # _merge không chép (mặc định None) → giữ None, vẫn xử lý phần còn lại của file
             config["notify"]["command"] = None
             warning = "notify.command phải là một list không rỗng gồm các chuỗi; bỏ qua cấu hình này"
+    if isinstance(notify_raw, dict):
+        recovered = notify_raw.get("recovered")
+        if recovered in (True, False, "critical"):
+            config["notify"]["recovered"] = recovered
+        repeat_rules = notify_raw.get("repeat_rules")
+        if repeat_rules is None or (isinstance(repeat_rules, list) and all(isinstance(x, str) for x in repeat_rules)):
+            config["notify"]["repeat_rules"] = repeat_rules
+        minimum = notify_raw.get("min_severity")
+        if minimum in ("info", "warning", "critical"):
+            config["notify"]["min_severity"] = minimum
     # Tương thích cấu hình cũ; khóa mới trong storage được ưu tiên nếu có mặt.
     if "recording" not in raw or not isinstance(raw.get("recording"), dict) or "normal_seconds" not in raw["recording"]:
         if "record_every_seconds" in raw and isinstance(raw["record_every_seconds"], (int, float)):

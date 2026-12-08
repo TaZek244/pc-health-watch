@@ -28,6 +28,7 @@ healthwatch/
   recording.py       rút gọn snapshot + lịch ghi thường/căng thẳng
   recorder.py        Hộp đen JSONL/gzip (fsync), xoay vòng và giới hạn dung lượng
   postmortem.py      `healthwatch report`: phân tích lần boot trước bị đơ
+  export.py          `healthwatch alerts`/`export`: gom cảnh báo và xuất gói hỗ trợ ẩn danh
   notify.py          notify-send + popup GTK3 + âm thanh
   daemon.py          Vòng lặp chính
   cli.py             daemon | status | report | test-alert | selftest

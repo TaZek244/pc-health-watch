@@ -10,12 +10,14 @@ import time
 from . import __version__, util
 from . import config as config_mod
 
-USAGE = """healthwatch {daemon,status,history,report,storage,check,test-alert,config}
+USAGE = """healthwatch {daemon,status,history,report,alerts,export,storage,check,test-alert,config}
 
   daemon        chạy theo dõi liên tục (thường do systemd --user chạy)
   status        tình trạng máy hiện tại
   history       số liệu hộp đen N phút gần nhất
   report        phân tích lần khởi động trước (sau khi máy đơ phải reset)
+  alerts        gom nhóm cảnh báo gần đây
+  export        gom hộp đen và thông tin chẩn đoán thành tar.gz
   storage       tình trạng dung lượng hộp đen (thêm --prune để dọn ngay)
   check         kiểm tra môi trường: journal, quyền, SysRq, earlyoom, smartctl...
   test-alert    gửi thử cảnh báo
@@ -272,6 +274,41 @@ def cmd_report(args):
     return 0
 
 
+def cmd_alerts(args):
+    from .export import group_alerts, window_records
+
+    groups = group_alerts(window_records(args.hours))
+    if args.json:
+        print(json.dumps(groups, ensure_ascii=False, indent=2))
+        return 0
+    print("{:<24} {:<9} {:>6} {:<19}  {}".format("Luật", "Mức", "Số lần", "Lần cuối", "Tiêu đề mới nhất"))
+    for item in groups:
+        print(
+            "{:<24} {:<9} {:>6} {:<19}  {}".format(
+                item["rule"],
+                item["severity"],
+                item["count"],
+                time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(item["last"])),
+                item["title"],
+            )
+        )
+    return 0
+
+
+def cmd_export(args):
+    from .export import export_report, summary_report
+
+    if args.summary:
+        print(summary_report(args.hours), end="")
+        return 0
+    out, size, _, _, _ = export_report(args.hours, args.out)
+    if args.json:
+        print(json.dumps({"path": out, "bytes": size}, ensure_ascii=False))
+    else:
+        print("Đã tạo {} ({:.1f} KB)".format(out, size / 1024.0))
+    return 0
+
+
 def cmd_storage(args):
     from .recorder import Recorder, iter_records, storage_usage
 
@@ -479,6 +516,14 @@ def build_parser():
     p = sub.add_parser("report")
     p.add_argument("--boot", type=int, default=-1, help="chỉ số boot của journalctl (-1 = lần trước)")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("alerts")
+    p.add_argument("--hours", type=float, default=24)
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("export")
+    p.add_argument("--hours", type=float, default=24)
+    p.add_argument("--out", default=None)
+    p.add_argument("--summary", action="store_true")
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("storage")
     p.add_argument("--prune", action="store_true")
     sub.add_parser("check")
@@ -499,6 +544,8 @@ def main(argv=None):
         "status": cmd_status,
         "history": cmd_history,
         "report": cmd_report,
+        "alerts": cmd_alerts,
+        "export": cmd_export,
         "storage": cmd_storage,
         "check": cmd_check,
         "test-alert": cmd_test_alert,
