@@ -137,6 +137,7 @@ Bụi bẩn bít khe tản nhiệt, keo tản nhiệt khô hoặc thiếu daemon
     sudo systemctl enable --now thermald
     ```
   - [ ] Vệ sinh quạt, khe tản nhiệt và tra lại keo tản nhiệt nếu nhiệt độ idle > 65°C hoặc tải nhẹ đã lên > 90°C.
+  - [ ] Laptop Intel mà firmware đặt giới hạn công suất dài hạn (PL1) quá cao so với tản nhiệt (`cat /sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw`): hạ PL1 bằng [`extras/cpu-power-limit`](../extras/cpu-power-limit/README.md) (mặc định 55 W, tự áp lại sau khi thức dậy).
 
 ---
 

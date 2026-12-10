@@ -1,0 +1,11 @@
+[Unit]
+Description=Giới hạn công suất CPU PL1 = 55 W (giảm nóng, giảm hạ xung)
+After=multi-user.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+Environment=PL1_W=55
+ExecStart=/usr/local/bin/cpu-pl1-limit.sh
+
+[Install]
+WantedBy=multi-user.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

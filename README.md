@@ -145,6 +145,7 @@ This removes the user installation, user service, generated command, SMART sudoe
 ```text
 healthwatch/   Collector, daemon, rules, recorder, CLI, reports, and watchdog code
 systemd/       User daemon and root watchdog unit files
+extras/        Optional add-ons, e.g. cpu-power-limit (lower Intel PL1 to curb thermal throttling)
 docs/          Architecture, troubleshooting, and freeze-watchdog documentation
 tests/         Unit tests
 install.sh     Installer, optional system setup, watchdog setup, and uninstall
