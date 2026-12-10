@@ -97,6 +97,23 @@ class TestClassifyHang(unittest.TestCase):
                 self.assertEqual(event["category"], "hang")
                 self.assertEqual(event["severity"], "critical")
 
+    def test_userspace_general_protection_fault_is_app_crash(self):
+        line = (
+            "traps: pango-view[231522] general protection fault "
+            "ip:7fe06518939c sp:7ffc22a38aa8 error:0 in libc.so.6[18939c,7fe065024000+17b000]"
+        )
+        event = classify(line)
+        self.assertIsNotNone(event)
+        self.assertEqual(event["category"], "app_crash")
+        self.assertEqual(event["severity"], "info")
+        self.assertIn("pango-view", event["summary"])
+
+    def test_userspace_general_protection_fault_without_tail_is_app_crash(self):
+        event = classify("traps: pango-view[231522] general protection fault")
+        self.assertIsNotNone(event)
+        self.assertEqual(event["category"], "app_crash")
+        self.assertEqual(event["severity"], "info")
+
 
 class TestClassifyGpu(unittest.TestCase):
     def test_gpu_critical(self):

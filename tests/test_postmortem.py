@@ -63,6 +63,20 @@ class PostmortemTest(unittest.TestCase):
         report = postmortem.analyze([{"type": "sample", "ts": 1}], [], False)
         self.assertTrue(any("đơ đột ngột" in finding["text"] for finding in report["findings"]))
 
+    def test_userspace_gpf_is_not_reported_as_kernel_hang(self):
+        report = postmortem.analyze(
+            [{"type": "sample", "ts": 1}],
+            [
+                {
+                    "category": "app_crash",
+                    "severity": "info",
+                    "summary": "Ứng dụng pango-view bị crash (general protection fault)",
+                }
+            ],
+            True,
+        )
+        self.assertFalse(any("hung task / soft lockup" in finding["text"] for finding in report["findings"]))
+
     def test_kernel_events_runner_and_build_report(self):
         def classify(line):
             return {"category": "disk", "severity": "critical", "summary": line}

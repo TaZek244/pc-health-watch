@@ -261,6 +261,15 @@ PATTERNS = [
         "Lỗi kernel: unable to handle",
     ),
     (
+        re.compile(
+            r"traps:\s*(?P<proc>\S+)\[\d+\]\s+general protection fault(?:\s+.*)?",
+            re.IGNORECASE,
+        ),
+        "app_crash",
+        "info",
+        "Ứng dụng {proc} bị crash (general protection fault)",
+    ),
+    (
         re.compile(r"general protection fault", re.IGNORECASE),
         "hang",
         "critical",
